@@ -53,7 +53,9 @@ non-bypassable in GitHub settings. Recommended required checks for a maintainer 
 
 - Windows-only behaviour (file-path semantics, desktop printing, installers, signing suites)
   is qualified only on Tier 3 dispatch; shared logic remains covered by the Linux gate.
-- The web package job builds without `CRAFT_FONTS_DIR` (the web-fonts hook no-ops); release
-  builds embed fonts. Packaging, URLs and size are still verified on every relevant change.
+- The web package job builds without `CRAFT_FONTS_DIR` (the web-fonts hook no-ops) and with
+  wasm-opt level 0 instead of `-Oz` (the `-Oz` pass killed the standard hosted runner twice on
+  2026-12-20, ~60 s in each time); release builds keep fonts and `-Oz`. Packaging, URLs and
+  (unoptimized) size are still verified on every relevant change.
 - The Affinity corpus workflow pins its own toolchain and runs the shared gate; it stays
   path-triggered in Tier 1 so import/export regressions surface before merge, not nightly.

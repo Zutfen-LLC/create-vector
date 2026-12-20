@@ -168,15 +168,32 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      # Restore the gate build's rolling entry (restore-only for this job, as in
+      # create-photo's heif-less variant): a cold Trunk release build takes ~35 min.
       - uses: storytold/craft-common-actions/actions/rust-cache@main
         with:
           cache-version: v2
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          job: gate
+          cache-workspace-crates: "true"
           align-environment: "true"
       - name: Install trunk
         uses: storytold/craft-common-actions/actions/install-trunk@main
+      # CI builds skip wasm-opt's -Oz pass: it OOM-kills the standard hosted runner
+      # (~60 s in, twice observed 2026-12-20; the release build keeps `z`). Level 0
+      # still validates the full Trunk build and packaging; the reported size is the
+      # unoptimized one. The index is restored afterwards.
+      - name: Downgrade wasm-opt for CI
+        run: |
+          INDEX=apps/vectorcraft-web/index.html
+          cp "$INDEX" "$INDEX.orig"
+          sed -i.sed 's| data-wasm-opt="z"| data-wasm-opt="0"|g' "$INDEX"
+          rm -f "$INDEX.sed"
+          grep -q 'data-wasm-opt="z"' "$INDEX" && { echo "error: wasm-opt z still in index.html" >&2; exit 1; }
       - name: Build and verify browser release
         run: packaging/web/package.sh
+      - name: Restore index.html
+        if: always()
+        run: mv -f apps/vectorcraft-web/index.html.orig apps/vectorcraft-web/index.html
       - name: Report package size
         if: success()
         run: |
