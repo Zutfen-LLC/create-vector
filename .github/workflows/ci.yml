@@ -184,11 +184,17 @@ jobs:
       # unoptimized one. The index is restored afterwards.
       - name: Downgrade wasm-opt for CI
         run: |
+          set -x
           INDEX=apps/vectorcraft-web/index.html
+          grep -n 'data-wasm-opt' "$INDEX" || true
           cp "$INDEX" "$INDEX.orig"
           sed -i.sed 's| data-wasm-opt="z"| data-wasm-opt="0"|g' "$INDEX"
           rm -f "$INDEX.sed"
-          grep -q 'data-wasm-opt="z"' "$INDEX" && { echo "error: wasm-opt z still in index.html" >&2; exit 1; }
+          grep -n 'data-wasm-opt' "$INDEX" || true
+          if grep -q 'data-wasm-opt="z"' "$INDEX"; then
+            echo "::error::wasm-opt z still in index.html after downgrade"
+            exit 1
+          fi
       - name: Build and verify browser release
         run: packaging/web/package.sh
       - name: Restore index.html
