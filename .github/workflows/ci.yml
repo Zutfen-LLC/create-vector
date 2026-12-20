@@ -148,7 +148,9 @@ jobs:
   # The gate's lint leg already wasm-checks the web set on every run (`cargo xtask ci` -> wasm);
   # this job adds the full Trunk release build, relative-URL validation and the zip.
   web:
-    timeout-minutes: 60
+    # A cold Trunk release build here took 36-65+ min (no gate rolling entry exists on this
+    # fork until a main gate run saves one); 60 min timed out twice. Warm runs take minutes.
+    timeout-minutes: 120
     name: web build and package
     needs: platforms
     if: ${{ !cancelled() && needs.platforms.outputs.web != 'false' }}
