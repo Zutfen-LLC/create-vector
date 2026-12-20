@@ -4,9 +4,8 @@ name: Windows tests
 # workflow runs on a push to the `release` branch, or by hand on any branch or tag
 # (`gh workflow run windows-tests.yml --ref <branch or tag>`). It does not run on pull requests,
 # on pushes to main or on a schedule, and release.yml does not wait for it.
+# Tier 3 desktop qualification (#57): on demand only, never automatic. See docs/ci-policy.md.
 on:
-  push:
-    branches: [release]
   workflow_dispatch:
 
 permissions:

@@ -1,9 +1,9 @@
 name: VectorCraft unsigned nightly
 
-# Automated daily nightly builds at 06:30 UTC, plus supervised manual runs by reviewed manual actors.
+# SUSPENDED on Zutfen forks (#57): no automated nightly publication. The job below is also
+# repository-guarded to storytold/vectorcraft, so runs here are skipped; dispatch remains the
+# preserved upstream path and needs separate maintainer authorization for this fork.
 on:
-  schedule:
-    - cron: '30 6 * * *'
   workflow_dispatch:
 
 permissions:
