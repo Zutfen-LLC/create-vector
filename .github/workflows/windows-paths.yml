@@ -1,19 +1,9 @@
 name: Windows file paths
+# Tier 3 desktop qualification (#57): on-demand only. The paths this workflow used to trigger
+# on (engine file_access, script file access, links) keep their shared-logic tests in the
+# Tier 1 Linux gate; Windows-only path semantics qualify on dispatch.
 on:
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/engine/Cargo.toml"
-      - "crates/engine/src/file_access.rs"
-      - "crates/engine/src/script/**"
-      - "crates/engine/src/cmd/links.rs"
-      - "crates/engine/src/cmd/findfiles/**"
-      - "crates/engine/src/cmd/fileio/access.rs"
-      - "crates/engine/src/tests/links.rs"
-      - "crates/engine/src/tests/link_paths.rs"
-      - "crates/engine/src/tests/script_*.rs"
-      - ".github/workflows/windows-paths.yml"
+  workflow_dispatch:
 permissions:
   contents: read
 # A newer push to a PR branch cancels its older run.
@@ -29,6 +19,7 @@ jobs:
   # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
   # pull request, so this workflow adds no cache entry of its own.
   windows:
+    if: github.event_name == 'workflow_dispatch'
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:

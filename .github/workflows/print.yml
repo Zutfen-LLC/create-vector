@@ -1,30 +1,8 @@
 name: Desktop printing
+# Tier 3 desktop qualification (#57): desktop printing is on-demand only. The shared
+# print-parameter logic stays covered by the Tier 1 Linux gate; dispatch this workflow to
+# qualify the Windows printing path and its cache entry.
 on:
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "apps/vectorcraft/Cargo.toml"
-      - "apps/vectorcraft/src/printing.rs"
-      - "apps/vectorcraft/src/printing/**"
-      - "crates/ui-egui/Cargo.toml"
-      - "crates/ui-egui/src/print.rs"
-      - ".github/workflows/print.yml"
-  # A push to main saves the Windows cache entry that pull requests restore.
-  push:
-    branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "apps/vectorcraft/Cargo.toml"
-      - "apps/vectorcraft/src/printing.rs"
-      - "apps/vectorcraft/src/printing/**"
-      - "crates/ui-egui/Cargo.toml"
-      - "crates/ui-egui/src/print.rs"
-      - ".github/workflows/print.yml"
-  # A weekly run on main saves a fresh entry after a new stable Rust changes the cache key.
-  schedule:
-    - cron: "23 6 * * 1"
   workflow_dispatch:
 permissions:
   contents: read

@@ -54,6 +54,9 @@ jobs:
 
   windows:
     name: Windows packaging and signing suites
+    # Tier 3 desktop qualification (#57): the PowerShell suites run on manual dispatch only;
+    # the Ubuntu synthetic suites above stay on PR/main paths.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

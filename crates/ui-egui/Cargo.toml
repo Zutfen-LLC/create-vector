@@ -135,8 +135,12 @@ toml = "1"
 brotli = { version = "9", default-features = false, features = ["std"] }
 
 # The files of other crates that this crate's tests read, for CI's test selection.
+# "." declares the repository-root read the selector computes from the cwd-relative
+# "../.." title datum in save_for_web's tests (preview_name sanitization cases resolve
+# against the member dir to the root), reproduced from create#57 run 50697807854.
 [package.metadata.craft]
 reads = [
+    ".",
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
     "docs/control-protocol.md",

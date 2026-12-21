@@ -7,11 +7,7 @@ on:
         description: Release run containing both RPM artifacts (empty selects the latest available pair)
         type: string
         default: ""
-  pull_request:
-    paths:
-      - .github/workflows/release-rpm-smoke.yml
-      - .github/scripts/release-rpm-smoke.py
-      - .github/scripts/tests/test_release_rpm_smoke.py
+  # Tier 3 (#57): the smoke test runs on manual dispatch only (it needs release artifacts).
 
 permissions: {}
 

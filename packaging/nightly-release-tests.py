@@ -251,7 +251,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_nightly_triggers_and_schedule_contract(self):
         expected_triggers = {
-            "nightly.yml": ["  schedule:", "  workflow_dispatch:"],
+            "nightly.yml": ["  workflow_dispatch:"],
             "nightly-sign.yml": ["  workflow_dispatch:"],
         }
         for name, expected in expected_triggers.items():
@@ -263,7 +263,8 @@ class TrustedSourcePreparation(unittest.TestCase):
                 self.assertEqual(triggers, expected, "workflow triggers must match the reviewed schedule contract")
         producer = (ROOT / ".github/workflows/nightly.yml").read_text()
         crons = re.findall(r"(?m)^    - cron: '([^']+)'$", producer)
-        self.assertEqual(crons, ["30 6 * * *"], "scheduled nightly cadence must stay at 06:30 UTC")
+        # Suspended on Zutfen forks (#57): no automated nightly schedule.
+        self.assertEqual(crons, [], "nightly publication is suspended on this fork; a schedule needs explicit review")
 
     def test_signer_serialization_contract_is_enforced(self):
         assert_nightly_serialization((ROOT / ".github/workflows/nightly-sign.yml").read_text())
@@ -381,6 +382,7 @@ class NightlyEnabledCallers(unittest.TestCase):
                        "github.ref_type == 'branch' && (github.event_name == 'schedule' || "
                        "github.event_name == 'workflow_dispatch')",
         "nightly-sign.yml": "github.repository == 'storytold/vectorcraft' && github.event_name == 'workflow_dispatch' && "
+                            "vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release && "
                             "github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'",
     }
 
