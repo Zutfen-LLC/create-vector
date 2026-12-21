@@ -69,7 +69,7 @@ jobs:
       archive-command: cargo xtask ci archive
       shard-archives: true
       after-archive-command: cargo xtask ci after-archive
-      lint-command: cargo xtask ci checks
+      lint-command: cargo xtask ci checks && python3 scripts/test-ci-web-first-aggregate.py
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
       # crate that depends on them. The `select legs` log lists the shards left out and why; pushes
@@ -103,9 +103,11 @@ jobs:
         **/fixtures/**
         crates/plugins/example-panel/**
 
-  # Whether the browser build runs (Tier 1, #57): main, manual runs, `full-ci` PRs and PRs
-  # touching anything the web build compiles or packages. Fail-safe: a failed selection has
-  # empty outputs, and the web job's condition treats anything but "false" as run.
+  # Whether the browser build runs (Tier 1, #57): conservative selection. Main, manual runs
+  # and `full-ci` PRs always build; on other PRs uncertainty (unknown paths, dependency or
+  # lockfile changes, a failed or empty diff) selects the web build, and `web=false` only when
+  # every changed file is documentation (root .md, docs/ or book/). A failed selection job
+  # also widens: the web job runs on a platforms failure (see its condition).
   platforms:
     if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     timeout-minutes: 10
@@ -128,20 +130,21 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
+          emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
           if [ "$EVENT" != pull_request ] || [ "$FULL" = true ]; then
-            echo "web=true" >> "$GITHUB_OUTPUT"
+            emit "web=true"
             exit 0
           fi
-          changed=$(git diff --name-only "$BASE" HEAD) || {
-            echo "::notice::changed-file selection failed; running the web build anyway"
-            echo "web=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          if echo "$changed" | grep -Eq '^(apps/vectorcraft-web/|apps/vectorcraft-plugin-worker/|packaging/web/|packaging/env\.sh$|crates/[^/]+/(src/|Cargo\.toml$|build\.rs$)|Cargo\.(toml|lock)$|rust-toolchain(\.toml)?$|\.cargo/config\.toml$|\.github/workflows/ci\.yml$)'; then
-            echo "web=true" >> "$GITHUB_OUTPUT"
+          web=true
+          if changed=$(git diff --name-only "$BASE" HEAD); then
+            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Ev '^([^/]+\.md|(docs|book)/)' | grep -q .; then
+              web=false
+              echo "::notice::documentation-only change; web build skipped (the Tier 1 gate still runs)"
+            fi
           else
-            echo "web=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::changed-file selection failed; running the web build anyway"
           fi
+          emit "web=$web"
 
   # The browser release build and packaging, as release.yml ships it (fonts enrich release
   # builds; without CRAFT_FONTS_DIR the web-fonts hook is a no-op and packaging still verifies).
@@ -153,7 +156,8 @@ jobs:
     timeout-minutes: 120
     name: web build and package
     needs: platforms
-    if: ${{ !cancelled() && needs.platforms.outputs.web != 'false' }}
+    # platforms skipped (unrelated label) keeps web skipped; a platforms failure widens.
+    if: ${{ !cancelled() && (needs.platforms.outputs.web == 'true' || needs.platforms.result == 'failure') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Harden runner
@@ -213,6 +217,34 @@ jobs:
               echo "- $(basename "$zip"): $(wc -c < "$zip" | tr -d ' ') bytes"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Stable web-first aggregate (#57): the Tier 1 required-check candidate. Passes only when
+  # the gate and (when selected) the web leg succeeded; missing, failed, cancelled or
+  # unexpectedly skipped required legs fail it (scripts/ci-web-first-aggregate.py, tested in
+  # the lint leg). Its `if` mirrors the gate job's, so unrelated label events neither run it
+  # nor pass it.
+  web-first:
+    name: web-first aggregate
+    needs: [gate, platforms, web]
+    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Tier 1 legs
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          PLATFORMS_RESULT: ${{ needs.platforms.result }}
+          PLATFORMS_WEB: ${{ needs.platforms.outputs.web }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci-web-first-aggregate.py
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
