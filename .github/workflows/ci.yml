@@ -201,10 +201,14 @@ jobs:
       # reclaim instead of killing the runner agent; the build step reports free memory.
       - name: Add swap for wasm-opt
         run: |
-          sudo fallocate -l 16G /swapfile
+          # Runners are occasionally reused with a live /swapfile from a prior job
+          # ("fallocate: Text file busy", run 50729482802): clear and recreate it.
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo swapon /swapfile || sudo swapon --fixpgsz /swapfile
           free -h
       - name: Build and verify browser release
         env:
