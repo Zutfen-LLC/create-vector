@@ -9,6 +9,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      reusable:
+        description: Isolate reusable callers from standalone supersession
+        type: boolean
+        required: true
       cold-build:
         type: boolean
         default: false
@@ -17,8 +21,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: affinity-corpus-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.reusable && format('affinity-reusable-{0}', github.run_id) || format('affinity-standalone-{0}', github.ref) }}
+  cancel-in-progress: ${{ !inputs.reusable }}
 
 jobs:
   affinity3:

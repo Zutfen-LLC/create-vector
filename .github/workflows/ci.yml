@@ -12,8 +12,6 @@ on:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       fast_feedback:
@@ -28,10 +26,9 @@ on:
 permissions:
   contents: read
 
-# PR updates cancel older commits for that PR. Main, schedules and dispatches have independent runs.
+# Main, schedules and dispatches have independent runs. PRs use ci-qualification.yml.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.run_id }}
 
 jobs:
   gate:
@@ -262,7 +259,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           grep -q "bytes" "$GITHUB_STEP_SUMMARY" || { echo "::error::no browser package found under dist/"; exit 1; }
 
-  # Stable web-first aggregate (#57): the Tier 1 required-check candidate. Passes only when
+      - name: Smoke the extracted release ZIP under a subpath
+        timeout-minutes: 6
+        run: |
+          shopt -s nullglob
+          packages=(dist/release/*.zip)
+          (( ${#packages[@]} == 1 ))
+          python3 scripts/ci-smoke-web-package.py "${packages[0]}" vectorcraft .craft-fonts
+
+  # Main and extended evidence. The generated PR workflow owns the required check. Passes only when
   # the gate and (when selected) the web leg succeeded; missing, failed, cancelled or
   # unexpectedly skipped required legs fail it (scripts/ci-web-first-aggregate.py, tested in
   # the lint leg). Its `if` mirrors the gate job's, so unrelated label events neither run it
@@ -280,9 +285,10 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: CI regression tests
-        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py
+        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && python3 scripts/test-ci-fast-feedback.py && python3 scripts/ci-generate-pr-workflow.py --check
       - name: Verify selection and configuration
         env:
           SELECTOR: ${{ needs.platforms.result }}
@@ -296,25 +302,50 @@ jobs:
             exit 1
           fi
           case "$SCOPE" in docs|ci-logic|native|web|full) ;; *) exit 1 ;; esac
+      - name: Plan bounded checks for this integration
+        id: plan
+        env:
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          SCOPE: ${{ needs.platforms.outputs.scope }}
+        run: python3 scripts/ci-fast-feedback.py
+      - name: Lint workflows
+        if: steps.plan.outputs.lint == 'true'
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --max-time 45 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
       - id: rust
         if: needs.platforms.outputs.scope != 'docs' && needs.platforms.outputs.scope != 'ci-logic'
         uses: storytold/craft-common-actions/actions/rust-channel@main
       - name: Rust formatting
-        if: needs.platforms.outputs.scope != 'docs' && needs.platforms.outputs.scope != 'ci-logic'
+        if: steps.rust.outcome == 'success'
         env:
           TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
         run: |
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
           cargo +"$TOOLCHAIN" fmt --all -- --check
+      - name: Localized Rust feedback (150 second budget)
+        if: steps.plan.outputs.package != ''
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+          PACKAGE: ${{ steps.plan.outputs.package }}
+          WASM: ${{ steps.plan.outputs.wasm }}
+          CARGO_BUILD_JOBS: '2'
+        run: python3 scripts/ci-fast-feedback.py rust
 
   affinity-full:
     if: ${{ !cancelled() && (github.event_name == 'schedule' || (inputs.cold_full && !inputs.fast_feedback)) }}
     uses: ./.github/workflows/affinity-corpus.yml
     with:
       cold-build: true
+      reusable: true
 
   web-first:
-    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'web-first aggregate' || 'extended CI aggregate' }}
+    name: extended CI aggregate
     needs: [fast-feedback, gate, platforms, web, affinity-full]
     # Override implicit success() to evaluate dependency failures/skips, but let
     # GitHub cancel this check (rather than continue with always()).
@@ -350,6 +381,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
             --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" \
             '.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head'
+          printf 'Qualified integration=%s base=%s head=%s\n' "$GITHUB_SHA" "$EVENT_BASE" "$EVENT_HEAD"
+      - name: Verify the generated PR workflow contract
+        run: python3 scripts/ci-generate-pr-workflow.py --check
       - name: Check Tier 1 legs
         env:
           LIVE_PR_RESULT: ${{ steps.live-pr.outcome }}
