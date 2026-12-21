@@ -15,6 +15,11 @@ GOOD = {
     "PLATFORMS_RESULT": "success",
     "PLATFORMS_WEB": "true",
     "EVENT_NAME": "pull_request",
+    "PR_ACTION": "synchronize",
+    "PR_DRAFT": "false",
+    "LIVE_PR_RESULT": "success",
+    "FAST_RESULT": "skipped",
+    "SCOPE": "full",
 }
 
 
@@ -29,7 +34,7 @@ class TestWebFirstAggregate(unittest.TestCase):
         self.assertEqual(evaluate(), [])
 
     def test_docs_only_web_skip_passes(self):
-        self.assertEqual(evaluate(WEB_RESULT="skipped", PLATFORMS_WEB="false"), [])
+        self.assertEqual(evaluate(WEB_RESULT="skipped", PLATFORMS_WEB="false", SCOPE="docs"), [])
 
     def test_web_skipped_when_selected_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="skipped"))
@@ -84,6 +89,25 @@ class TestWebFirstAggregate(unittest.TestCase):
 
     def test_gate_failure_fails(self):
         self.assertTrue(evaluate(GATE_RESULT="failure"))
+
+
+    def test_only_live_ready_event_with_exact_head_can_qualify(self):
+        self.assertEqual(evaluate(PR_ACTION="ready_for_review"), [])
+        for kw in ({"PR_DRAFT": "true", "FAST_RESULT": "success"},
+                   {"PR_DRAFT": ""}, {"PR_ACTION": "converted_to_draft"},
+                   {"PR_ACTION": "labeled"}, {"LIVE_PR_RESULT": "failure"},
+                   {"LIVE_PR_RESULT": "skipped"}, {"LIVE_PR_RESULT": "cancelled"},
+                   {"LIVE_PR_RESULT": ""}, {"FAST_RESULT": "success"},
+                   {"FAST_RESULT": ""}, {"SCOPE": "unknown"},
+                   {"SCOPE": "docs", "PLATFORMS_WEB": "true"}):
+            with self.subTest(**kw):
+                self.assertTrue(evaluate(**kw))
+
+    def test_docs_or_ci_logic_do_not_excuse_missing_native_gate(self):
+        for scope in ("docs", "ci-logic"):
+            self.assertEqual(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped"), [])
+            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", GATE_RESULT="skipped"))
+            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", EVENT_NAME="schedule"))
 
 
 if __name__ == "__main__":

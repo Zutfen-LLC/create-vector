@@ -5,27 +5,34 @@ Zutfen Create is a browser-hosted product today; standalone desktop apps are a p
 product, not a current release target. These are **public** repositories, so public PR/main CI
 runs on **standard GitHub-hosted runners only** — never Zutfen's private self-hosted fleet.
 
-## Tiers
+## CI lanes
 
-| Tier | Trigger | What runs |
+| Lane | Trigger | Scope and check |
 |---|---|---|
-| 1 — Web-first PR/main | Every PR and main push | Hosted Linux gate (`gate`, explicit `ubuntu-24.04`): fmt/clippy/layers and the other `cargo xtask ci checks` steps including the wasm32 check of the web set, doctests, dependency-aware test shards (`select-tests`), corpus samples. Conservative `web build and package` (`packaging/web/package.sh`: Trunk release build, relative-URL validation, zip + size report); `web-first aggregate` check over the applicable legs. `affinity-corpus.yml` on `crates/**`/`xtask/**` changes (document compatibility stays in the merge path). Governance: house-rules, packaging-lint, nightly-check's Ubuntu suites, SonarCloud PR analysis. |
-| 2 — Extended | Nightly schedule (`ci.yml` 03:37 UTC cold build, all shards) or explicit `workflow_dispatch` of `ci.yml` | Full Linux shard selection; cold cache only on the schedule. Tier 3 workflows have separate dispatches. |
-| 3 — Native desktop | Explicit on-demand only (`workflow_dispatch`) | `windows-tests.yml`, `windows-paths.yml`, `print.yml`, `windows-arm64.yml`, `freebsd.yml`, `nix.yml`, `nightly-macos.yml`, `nightly-check.yml`'s Windows suites, `release-rpm-smoke.yml`. No schedules, no push/PR paths. Dispatch with `gh workflow run <file>`. |
+| Draft fast feedback (2–5 min objective) | Draft opened, synchronized, reopened or converted back to draft; `ci.yml` dispatch with `fast_feedback=true` | PR-wide Git scope, focused selector/aggregate/workflow tests, and Rust fmt unless the change is audited prose or CI logic only. `fast feedback (informational)` is not merge qualification. The required-name PR verdict deliberately fails on a draft instead of ending `skipped`. Other governance workflows retain their existing triggers. |
+| Merge qualification (10–15 min objective) | Ready opened, synchronized, reopened or marked ready, including transitions without changing the head; `main` pushes | Native gate and applicable optimized web package. `web-first aggregate` requires the tested PR merge ref to have the event's exact head/base, and validates both against the live open, ready PR before crediting the prerequisite jobs. |
+| Extended / release qualification | Schedule, or dispatch `ci.yml` on an explicitly approved exact candidate ref with `cold_full=true` | Full Linux gate, cold native and WASM compilation (no target-cache restore), optimized font-equipped package, size/integrity. Dispatch without `cold_full` runs full coverage but permits the normal build cache; it is not a cold release witness. Both use `extended CI aggregate`, never the PR check name. No publishing. |
+| Desktop (on demand, unchanged) | Explicit on-demand only (`workflow_dispatch`) | `windows-tests.yml`, `windows-paths.yml`, `print.yml`, `windows-arm64.yml`, `freebsd.yml`, `nix.yml`, `nightly-macos.yml`, `nightly-check.yml`'s Windows suites, `release-rpm-smoke.yml`. No schedules, no push/PR paths. Dispatch with `gh workflow run <file>`. |
 
-Path selection widens for unknown/shared/dependency paths or if the diff cannot be determined.
-Only a successful selector with valid outputs can authorize a documentation-only web skip on a
-PR. A selector failure is allowed only when the required widened coverage succeeds: Linux gate
-and web package. Vector has no nightly exception for a skipped selector or web package.
-The gate's shard selection only removes shards a change cannot reach. Missing results,
-cancellation and unexpected skips are not a pass.
+A ready PR and a main push still use the inherited native archive/build, lint and test jobs.
+An exact allowlist of human prose and selector/verdict test logic may omit **only** the optimized
+web build on a PR. Both endpoints of renames, deletions, and unusual filenames are classified using
+NUL-delimited Git name/status records with rename detection disabled. Both the PR-wide merge-base
+comparison and the tested integration diff must support the reduction. Changes to workflow YAML,
+runner/toolchain/cache inputs, build-read docs, dependencies and unmodeled paths widen coverage.
+Localized Rust edits retain the existing dependency-aware native path. An unverifiable, malformed
+or empty comparison cannot qualify a merge. Main, schedules and full dispatches do not narrow.
 
-The `web-first aggregate` job uses `!cancelled()` as its only job condition. It evaluates
-failed/skipped dependencies without implicit `success()` filtering; a cancelled workflow
-cancels the check instead of letting an `always()` verdict continue.
-GitHub can treat a conditionally skipped job as passing for merge protection; PR label changes
-are therefore not CI triggers. Use explicit dispatch on the intended ref instead of `full-ci`:
-`gh workflow run ci.yml --ref <branch>` for full CI, or dispatch the specific Tier 3 workflow.
+The verdict job's sole condition is `!cancelled()`: it evaluates failed/skipped dependencies without
+implicit `success()` filtering, and cancellation prevents a pass. A failed selector can qualify only
+through widened checks; missing/contradictory scope, unexpected skips, missing jobs and stale PR
+identities fail closed. Labels create no CI verdict. PR transitions and pushes share a per-PR
+concurrency key; other events have independent run IDs. Do not treat a prior candidate's result as
+proof for a later head or base.
+
+An explicitly approved release witness requires the actual candidate commit, an exact-source
+successful cold-full run, and package integrity/size evidence. A successful dispatch, a dependency
+cache hit, or an optimized PR package by itself is not authority to publish or stage.
 
 ## Suspended distribution
 
@@ -76,3 +83,18 @@ change branch protection.
   the job timeout is 120m for cold builds.
 - The Affinity corpus workflow pins its own toolchain and runs the shared gate; it stays
   path-triggered in Tier 1 so import/export regressions surface before merge, not nightly.
+
+## Timing baseline and remaining work
+
+Four prior successful runs (50721795904, 50732251745, 50814412484 and 50828989169) took 65.2–113.5
+min end-to-end (140.0–185.8 runner-min), including 62.3–111.6 min web jobs and about 9.7 GiB/run
+of transient shard archives. The rolling native gate cache restored in all four web jobs; that hit
+was not a hit for the optimized WASM. On main 50828989169 the initial release compile phase took
+48m48s and the package job took 111m34s. The remaining time includes tool setup, optimization
+and packaging. These measurements are not a controlled warm/cold pair.
+
+No compiled or optimized output cache was added. A native rolling cache hit does not make `-Oz`
+cheap; do not re-use a package across changed sources. Splitting and keying the WASM/optimizer
+pipeline requires a separate exact-input benchmark and invalidation proof before adoption. No
+standalone browser interaction test is claimed by package generation. Compare exact-head hosted
+results before treating the timing targets or new cold witness as achieved.
