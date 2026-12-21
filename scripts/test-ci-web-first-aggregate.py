@@ -19,6 +19,7 @@ GOOD = {
     "PR_DRAFT": "false",
     "LIVE_PR_RESULT": "success",
     "FAST_RESULT": "skipped",
+    "AFFINITY_RESULT": "skipped",
     "SCOPE": "full",
 }
 
@@ -68,9 +69,16 @@ class TestWebFirstAggregate(unittest.TestCase):
                 self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
 
     def test_vector_schedule_requires_web_and_selector(self):
-        self.assertEqual(evaluate(EVENT_NAME="schedule"), [])
-        self.assertTrue(evaluate(EVENT_NAME="schedule", PLATFORMS_RESULT="skipped",
+        self.assertEqual(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success"), [])
+        self.assertTrue(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success", PLATFORMS_RESULT="skipped",
                                  PLATFORMS_WEB="", WEB_RESULT="skipped"))
+
+    def test_cold_full_requires_affinity(self):
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertEqual(evaluate(EVENT_NAME=event, COLD_FULL="true", AFFINITY_RESULT="success"), [])
+            for result in ("", "skipped", "failure", "cancelled"):
+                with self.subTest(event=event, result=result):
+                    self.assertTrue(evaluate(EVENT_NAME=event, COLD_FULL="true", AFFINITY_RESULT=result))
 
     def test_web_failure_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="failure"))

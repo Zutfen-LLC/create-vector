@@ -30,6 +30,10 @@ identities fail closed. Labels create no CI verdict. PR transitions and pushes s
 concurrency key; other events have independent run IDs. Do not treat a prior candidate's result as
 proof for a later head or base.
 
+Vector cold-full runs require the existing Affinity corpus via a local reusable call, in addition
+to the native gate and optimized package's pinned font/notice verification. The independent PR/main
+corpus path triggers are retained.
+
 An explicitly approved release witness requires the actual candidate commit, an exact-source
 successful cold-full run, and package integrity/size evidence. A successful dispatch, a dependency
 cache hit, or an optimized PR package by itself is not authority to publish or stage.

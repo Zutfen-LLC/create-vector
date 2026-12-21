@@ -36,6 +36,9 @@ def evaluate(env):
         return ["unrecognized qualification event"]
 
     problems = []
+    cold_full = event == "schedule" or (event == "workflow_dispatch" and env.get("COLD_FULL") == "true")
+    if env.get("AFFINITY_RESULT") != ("success" if cold_full else "skipped"):
+        problems.append("cold full qualification requires the exact-source Affinity corpus; otherwise it is separate")
     if env.get("FAST_RESULT") != "skipped":
         problems.append("full qualification must not use the informational job")
     scope = env.get("SCOPE")

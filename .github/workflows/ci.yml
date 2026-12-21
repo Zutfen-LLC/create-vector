@@ -224,6 +224,7 @@ jobs:
       - name: Build and verify browser release
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
           CARGO_BUILD_JOBS: "2"
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -233,6 +234,7 @@ jobs:
       # 2026-12-21 (run 50721795904); fail past 100 MiB so silent growth is caught.
       - name: Report and limit package size
         if: success()
+        shell: bash
         run: |
           shopt -s nullglob
           wasms=(dist/web/*.wasm)
@@ -248,6 +250,7 @@ jobs:
             done
             for zip in "${zips[@]}"; do
               unzip -tq "$zip" >&2
+              python3 scripts/ci-verify-web-fonts.py "$zip" .craft-fonts crates/text/web-fonts.txt >&2
               sha256sum -- "$zip" >&2
               bytes=$(wc -c < "$zip" | tr -d ' ')
               echo "- $(basename "$zip"): $bytes bytes"
@@ -304,9 +307,15 @@ jobs:
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
           cargo +"$TOOLCHAIN" fmt --all -- --check
 
+  affinity-full:
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (inputs.cold_full && !inputs.fast_feedback)) }}
+    uses: ./.github/workflows/affinity-corpus.yml
+    with:
+      cold-build: true
+
   web-first:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && 'web-first aggregate' || 'extended CI aggregate' }}
-    needs: [fast-feedback, gate, platforms, web]
+    needs: [fast-feedback, gate, platforms, web, affinity-full]
     # Override implicit success() to evaluate dependency failures/skips, but let
     # GitHub cancel this check (rather than continue with always()).
     if: ${{ !cancelled() }}
@@ -328,6 +337,7 @@ jobs:
         run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py
       - name: Check live PR identity
         id: live-pr
+        shell: bash
         if: github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -343,6 +353,8 @@ jobs:
       - name: Check Tier 1 legs
         env:
           LIVE_PR_RESULT: ${{ steps.live-pr.outcome }}
+          COLD_FULL: ${{ inputs.cold_full }}
+          AFFINITY_RESULT: ${{ needs.affinity-full.result }}
           PR_ACTION: ${{ github.event.action }}
           PR_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
           FAST_DISPATCH: ${{ inputs.fast_feedback }}
