@@ -211,17 +211,30 @@ jobs:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
           CARGO_BUILD_JOBS: "2"
         run: packaging/web/package.sh
-      - name: Report package size
+      # Package size gate (#57): the optimized, font-equipped zip measured 84M on
+      # 2026-12-21 (run 50721795904); fail past 100 MiB so silent growth is caught.
+      - name: Report and limit package size
         if: success()
         run: |
+          limit=104857600
           {
             echo "### Browser package"
             echo
-            for zip in dist/*.zip; do
+            for wasm in dist/web/*.wasm; do
+              [ -f "$wasm" ] || continue
+              echo "- $(basename "$wasm"): $(wc -c < "$wasm" | tr -d ' ') bytes"
+            done
+            for zip in dist/release/*.zip; do
               [ -f "$zip" ] || continue
-              echo "- $(basename "$zip"): $(wc -c < "$zip" | tr -d ' ') bytes"
+              bytes=$(wc -c < "$zip" | tr -d ' ')
+              echo "- $(basename "$zip"): $bytes bytes"
+              if [ "$bytes" -gt "$limit" ]; then
+                echo "::error::browser package zip is $bytes bytes, over the 100 MiB limit"
+                exit 1
+              fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
+          grep -q "bytes" "$GITHUB_STEP_SUMMARY" || { echo "::error::no browser package found under dist/"; exit 1; }
 
   # Stable web-first aggregate (#57): the Tier 1 required-check candidate. Passes only when
   # the gate and (when selected) the web leg succeeded; missing, failed, cancelled or

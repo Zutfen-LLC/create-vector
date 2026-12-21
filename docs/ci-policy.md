@@ -62,9 +62,12 @@ change branch protection.
 
 - Windows-only behaviour (file-path semantics, desktop printing, installers, signing suites)
   is qualified only on Tier 3 dispatch; shared logic remains covered by the Linux gate.
-- The web package job builds without `CRAFT_FONTS_DIR` (the web-fonts hook no-ops) and with
-  wasm-opt level 0 instead of `-Oz` (the `-Oz` pass killed the standard hosted runner twice on
-  2026-12-20, ~60 s in each time); release builds keep fonts and `-Oz`. Packaging, URLs and
-  (unoptimized) size are still verified on every relevant change.
+- The web package job builds the production configuration: wasm-opt `-Oz` (unchanged
+  `index.html`) with fonts equipped (`CRAFT_FONTS_DIR` at the release pin). Cold timings on
+  the standard 16 GiB hosted runner (2026-12-21, run 50721795904): compile 37m at
+  `CARGO_BUILD_JOBS=2`, then wasm-opt `-Oz` ~22m with a 16G swapfile — without swap the
+  runner died ~60 s into `-Oz` on three consecutive attempts while the compile itself
+  succeeded. The zip limit is 100 MiB (measured 84M). Warm-cache runs are far shorter;
+  the job timeout is 120m for cold builds.
 - The Affinity corpus workflow pins its own toolchain and runs the shared gate; it stays
   path-triggered in Tier 1 so import/export regressions surface before merge, not nightly.
