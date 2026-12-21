@@ -15,6 +15,7 @@ GOOD = {
     "PLATFORMS_RESULT": "success",
     "PLATFORMS_WEB": "true",
     "EVENT_NAME": "pull_request",
+    "RUN_CANCELLED": "false",
 }
 
 
@@ -33,6 +34,44 @@ class TestWebFirstAggregate(unittest.TestCase):
 
     def test_web_skipped_when_selected_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="skipped"))
+
+    def test_bad_selector_result_cannot_justify_web_skip(self):
+        for result in (None, "", "skipped", "cancelled", "unknown"):
+            with self.subTest(result=result):
+                env = dict(GOOD, WEB_RESULT="skipped", PLATFORMS_WEB="false")
+                if result is None:
+                    del env["PLATFORMS_RESULT"]
+                else:
+                    env["PLATFORMS_RESULT"] = result
+                self.assertTrue(aggregate.evaluate(env))
+
+    def test_success_requires_valid_web_output_even_if_web_succeeded(self):
+        for web in ("skipped", "success"):
+            for output in (None, "", "yes", "False", " false "):
+                with self.subTest(web=web, output=output):
+                    env = dict(GOOD, WEB_RESULT=web)
+                    if output is None:
+                        del env["PLATFORMS_WEB"]
+                    else:
+                        env["PLATFORMS_WEB"] = output
+                    self.assertTrue(aggregate.evaluate(env))
+
+    def test_docs_only_result_requires_explicit_skip_or_web_success(self):
+        self.assertTrue(evaluate(WEB_RESULT="", PLATFORMS_WEB="false"))
+        self.assertTrue(evaluate(WEB_RESULT="unknown", PLATFORMS_WEB="false"))
+        for event in ("push", "workflow_dispatch", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
+
+    def test_cancelled_run_cannot_pass_even_with_green_legs(self):
+        for state in ("true", ""):
+            with self.subTest(state=state):
+                self.assertTrue(evaluate(RUN_CANCELLED=state))
+
+    def test_vector_schedule_requires_web_and_selector(self):
+        self.assertEqual(evaluate(EVENT_NAME="schedule"), [])
+        self.assertTrue(evaluate(EVENT_NAME="schedule", PLATFORMS_RESULT="skipped",
+                                 PLATFORMS_WEB="", WEB_RESULT="skipped"))
 
     def test_web_failure_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="failure"))

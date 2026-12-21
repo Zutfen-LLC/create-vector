@@ -12,23 +12,20 @@ on:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
-  # `labeled` so adding the `full-ci` label starts a run of all six shards.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end. Adding
-# any label other than `full-ci` gets a group of its own, so it never cancels a real run.
+# PR updates cancel older commits for that PR. Main, schedules and dispatches have independent runs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
     # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
     permissions:
@@ -73,7 +70,7 @@ jobs:
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
       # crate that depends on them. The `select legs` log lists the shards left out and why; pushes
-      # to main, the nightly run and the `full-ci` label run all five. `shard-members` names each
+      # to main, the nightly run and manual dispatch run all five. `shard-members` names each
       # shard's crates, as xtask/src/shards.rs › GROUPS does.
       select-tests: true
       shard-members: |
@@ -103,13 +100,12 @@ jobs:
         **/fixtures/**
         crates/plugins/example-panel/**
 
-  # Whether the browser build runs (Tier 1, #57): conservative selection. Main, manual runs
-  # and `full-ci` PRs always build; on other PRs uncertainty (unknown paths, dependency or
+  # Whether the browser build runs (Tier 1, #57): conservative selection. Main, schedule and manual runs
+  # always build; on PRs uncertainty (unknown paths, dependency or
   # lockfile changes, a failed or empty diff) selects the web build, and `web=false` only when
   # every changed file is documentation (root .md, docs/ or book/). A failed selection job
   # also widens: the web job runs on a platforms failure (see its condition).
   platforms:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     timeout-minutes: 10
     name: select platforms
     runs-on: ubuntu-24.04
@@ -128,10 +124,9 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-          FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
           emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
-          if [ "$EVENT" != pull_request ] || [ "$FULL" = true ]; then
+          if [ "$EVENT" != pull_request ]; then
             emit "web=true"
             exit 0
           fi
@@ -159,7 +154,7 @@ jobs:
     timeout-minutes: 120
     name: web build and package
     needs: platforms
-    # platforms skipped (unrelated label) keeps web skipped; a platforms failure widens.
+    # A platforms failure widens coverage.
     if: ${{ !cancelled() && (needs.platforms.outputs.web == 'true' || needs.platforms.result == 'failure') }}
     runs-on: ubuntu-24.04
     steps:
@@ -248,7 +243,8 @@ jobs:
   web-first:
     name: web-first aggregate
     needs: [gate, platforms, web]
-    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    # A skipped job can satisfy a required check; always evaluate dependency results.
+    if: ${{ always() }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -260,15 +256,22 @@ jobs:
         with:
           persist-credentials: false
       - name: Test aggregate logic
-        run: python3 scripts/test-ci-web-first-aggregate.py
+        run: python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py
       - name: Check Tier 1 legs
+        if: ${{ always() }}
         env:
+          RUN_CANCELLED: ${{ cancelled() && 'true' || 'false' }}
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
           PLATFORMS_RESULT: ${{ needs.platforms.result }}
           PLATFORMS_WEB: ${{ needs.platforms.outputs.web }}
           EVENT_NAME: ${{ github.event_name }}
-        run: python3 scripts/ci-web-first-aggregate.py
+        run: |
+          if [ "$RUN_CANCELLED" != false ]; then
+            echo '::error::web-first validation was cancelled'
+            exit 1
+          fi
+          python3 scripts/ci-web-first-aggregate.py
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the

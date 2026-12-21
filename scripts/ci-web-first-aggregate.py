@@ -2,43 +2,41 @@
 """Web-first aggregate gate (#57): fail unless every applicable Tier 1 leg succeeded.
 
 Reads job results from the environment (wired in ci.yml's `web-first aggregate` job):
-  GATE_RESULT, WEB_RESULT, PLATFORMS_RESULT, PLATFORMS_WEB, EVENT_NAME
+  GATE_RESULT, WEB_RESULT, PLATFORMS_RESULT, PLATFORMS_WEB, EVENT_NAME, RUN_CANCELLED
 
-Rules (fail closed):
-- gate must succeed whenever this aggregate runs (its `if` mirrors the gate's).
-- a failed or cancelled web leg always fails the aggregate.
-- web is expected when platform selection ran and chose it, or when selection
-  itself failed (fail-safe: selection failure must widen, never narrow, coverage);
-  an expected-but-not-successful web leg fails.
-Selection failure alone does not fail the aggregate: it is the fail-safe path
-and the widened legs (gate tests everything, web runs) are what is checked.
+Only successful selection with valid outputs can authorize a docs-only
+web skip. A failed selector must widen coverage, not excuse missing legs.
 """
 import os
 import sys
 
 
 def evaluate(env):
-    def get(key, default=""):
-        return (env.get(key) or default).strip()
-
-    gate = get("GATE_RESULT")
-    web = get("WEB_RESULT")
-    platforms = get("PLATFORMS_RESULT")
-    platforms_web = get("PLATFORMS_WEB")
+    gate = env.get("GATE_RESULT")
+    web = env.get("WEB_RESULT")
+    platforms = env.get("PLATFORMS_RESULT")
+    platforms_web = env.get("PLATFORMS_WEB")
+    event = env.get("EVENT_NAME")
 
     problems = []
-
+    if env.get("RUN_CANCELLED") != "false":
+        problems.append("workflow is cancelled or cancellation status is missing/invalid")
     if gate != "success":
         problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
 
-    web_expected = (platforms == "success" and platforms_web == "true") or platforms == "failure"
-    if web in ("failure", "cancelled"):
-        problems.append(f"web leg {web}")
-    elif web_expected and web != "success":
-        problems.append(
-            f"web leg expected but result is {web or 'missing'} "
-            f"(platforms={platforms}, web={platforms_web})"
-        )
+    valid_selection = platforms == "success" and platforms_web in ("true", "false")
+    if platforms == "success":
+        if platforms_web not in ("true", "false"):
+            problems.append(f"invalid selector web output: {platforms_web!r}")
+        elif platforms_web == "false" and event != "pull_request":
+            problems.append("documentation-only web selection is restricted to pull requests")
+            valid_selection = False
+    elif platforms != "failure":
+        problems.append(f"selector unexpectedly {platforms or 'missing'}")
+
+    web_skip_ok = valid_selection and platforms_web == "false"
+    if web != "success" and not (web == "skipped" and web_skip_ok):
+        problems.append(f"web leg unexpectedly {web or 'missing'}")
 
     return problems
 
@@ -46,7 +44,7 @@ def evaluate(env):
 def main():
     env = dict(os.environ)
     problems = evaluate(env)
-    for key in ("GATE_RESULT", "WEB_RESULT", "PLATFORMS_RESULT", "PLATFORMS_WEB", "EVENT_NAME"):
+    for key in ("GATE_RESULT", "WEB_RESULT", "PLATFORMS_RESULT", "PLATFORMS_WEB", "EVENT_NAME", "RUN_CANCELLED"):
         print(f"{key}={env.get(key, '')}")
     if problems:
         for problem in problems:

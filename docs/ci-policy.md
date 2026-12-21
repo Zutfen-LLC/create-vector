@@ -10,33 +10,37 @@ runs on **standard GitHub-hosted runners only** — never Zutfen's private self-
 | Tier | Trigger | What runs |
 |---|---|---|
 | 1 — Web-first PR/main | Every PR and main push | Hosted Linux gate (`gate`, explicit `ubuntu-24.04`): fmt/clippy/layers and the other `cargo xtask ci checks` steps including the wasm32 check of the web set, doctests, dependency-aware test shards (`select-tests`), corpus samples. Conservative `web build and package` (`packaging/web/package.sh`: Trunk release build, relative-URL validation, zip + size report); `web-first aggregate` check over the applicable legs. `affinity-corpus.yml` on `crates/**`/`xtask/**` changes (document compatibility stays in the merge path). Governance: house-rules, packaging-lint, nightly-check's Ubuntu suites, SonarCloud PR analysis. |
-| 2 — Extended | Nightly schedule (`ci.yml` 03:37 UTC cold build, all shards) or explicit `workflow_dispatch` | Full Linux suite from a cold cache; manual reruns of any Tier 3 workflow. |
+| 2 — Extended | Nightly schedule (`ci.yml` 03:37 UTC cold build, all shards) or explicit `workflow_dispatch` of `ci.yml` | Full Linux shard selection; cold cache only on the schedule. Tier 3 workflows have separate dispatches. |
 | 3 — Native desktop | Explicit on-demand only (`workflow_dispatch`) | `windows-tests.yml`, `windows-paths.yml`, `print.yml`, `windows-arm64.yml`, `freebsd.yml`, `nix.yml`, `nightly-macos.yml`, `nightly-check.yml`'s Windows suites, `release-rpm-smoke.yml`. No schedules, no push/PR paths. Dispatch with `gh workflow run <file>`. |
 
-Path selection fails safe, conservatively: the gate's shard selection only *removes* shards a
-change cannot reach (logged as `select legs`), and web selection defaults to running —
-unknown paths, dependency/lockfile changes, a failed or empty diff all build the web package;
-`web=false` only when every changed file is documentation (root `.md`, `docs/`, `book/`). A
-failed `select platforms` job also widens (the web leg runs on a platforms failure). The
-`web-first aggregate` job passes only when the gate and (when selected) the web leg succeeded
-— missing, failed, cancelled or unexpectedly skipped required legs fail it
-(`scripts/ci-web-first-aggregate.py`, unit-tested in the lint leg). Unrelated label events
-run none of it (separate concurrency group; conditions require `full-ci` or a non-label event).
+Path selection widens for unknown/shared/dependency paths or if the diff cannot be determined.
+Only a successful selector with valid outputs can authorize a documentation-only web skip on a
+PR. A selector failure is allowed only when the required widened coverage succeeds: Linux gate
+and web package. Vector has no nightly exception for a skipped selector or web package.
+The gate's shard selection only removes shards a change cannot reach. Missing results,
+cancellation and unexpected skips are not a pass.
+
+The `web-first aggregate` job evaluates dependency results even after failures/skips, and
+rejects cancellation inside the check rather than conditionally skipping the required job.
+GitHub can treat a conditionally skipped job as passing for merge protection; PR label changes
+are therefore not CI triggers. Use explicit dispatch on the intended ref instead of `full-ci`:
+`gh workflow run ci.yml --ref <branch>` for full CI, or dispatch the specific Tier 3 workflow.
 
 ## Suspended distribution
 
 No automatic native release, nightly publication, signing, notarization or upstream service
 notification runs on this fork:
 
-- `release.yml`: dispatch-only. No schedule, no push-to-`release` signed builds, and no
-  release-event trigger — publishing a GitHub release here cannot start the Flatpak OCI
-  publishing step (also dispatch-only via its input). Needs separate maintainer authorization
-  for a future desktop release. See `docs/releasing.md`.
-- `nightly.yml`: schedule removed; the job is also repository-guarded to
-  `storytold/vectorcraft`. `nightly-dispatch.yml` / `nightly-sign.yml` are likewise guarded
-  and skipped here. Preserved for a future authorized desktop release.
+- `release.yml` and `nightly-sign.yml` are dispatch-only. Native release, signing and
+  Flatpak OCI publishing require both repository variable `NATIVE_RELEASE_ENABLED=true` and
+  dispatch input `authorize_native_release: true`. Leave the variable unset on this fork.
+  Ordinary dispatch starts none of those jobs, even if a version or OCI tag is supplied.
+  The signer also retains its upstream-repository and signer-branch restrictions.
+- `nightly.yml` is dispatch-only and guarded to `storytold/vectorcraft`. The
+  `nightly-dispatch.yml` relay retains its upstream-only `workflow_run` guard and cannot
+  dispatch a signer from this fork.
 - `sonarcloud.yml`: the nightly-admission `workflow_run` chain and its `nightly-commit` job
-  are removed (no automated nightly exists to admit); PR/manual analysis remains.
+  are removed; PR/manual analysis remains.
 - `notify-services.yml`: job guarded to `storytold/vectorcraft`; skipped here.
 
 ## Runners, caches, artifacts
