@@ -69,7 +69,7 @@ jobs:
       archive-command: cargo xtask ci archive
       shard-archives: true
       after-archive-command: cargo xtask ci after-archive
-      lint-command: cargo xtask ci checks && python3 scripts/test-ci-web-first-aggregate.py
+      lint-command: cargo xtask ci checks
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
       # crate that depends on them. The `select legs` log lists the shards left out and why; pushes
@@ -196,6 +196,16 @@ jobs:
           align-environment: "true"
       - name: Install trunk
         uses: storytold/craft-common-actions/actions/install-trunk@main
+      # wasm-opt -Oz on this bundle exceeds the standard runner's 16 GiB and the runner
+      # died ~60 s into optimizing (three attempts, 2026-12-20/21). Swap lets the kernel
+      # reclaim instead of killing the runner agent; the build step reports free memory.
+      - name: Add swap for wasm-opt
+        run: |
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
       - name: Build and verify browser release
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
@@ -232,6 +242,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test aggregate logic
+        run: python3 scripts/test-ci-web-first-aggregate.py
       - name: Check Tier 1 legs
         env:
           GATE_RESULT: ${{ needs.gate.result }}
