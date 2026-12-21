@@ -382,6 +382,7 @@ class NightlyEnabledCallers(unittest.TestCase):
                        "github.ref_type == 'branch' && (github.event_name == 'schedule' || "
                        "github.event_name == 'workflow_dispatch')",
         "nightly-sign.yml": "github.repository == 'storytold/vectorcraft' && github.event_name == 'workflow_dispatch' && "
+                            "vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release && "
                             "github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'",
     }
 
