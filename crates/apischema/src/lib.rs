@@ -32,7 +32,7 @@ pub const MAX_DEPTH: usize = 16;
 
 /// The largest object id [`Type::Id`] takes: 2^53 - 1, the largest integer every JSON reader holds
 /// exactly.
-pub const MAX_ID: u64 = 2u64.pow(53) - 1;
+pub const MAX_ID: u64 = (1 << 53) - 1;
 
 /// How many characters of a refused value an error shows.
 const SHOWN_CHARS: usize = 40;
@@ -951,11 +951,3 @@ fn type_schema(ty: &Type, depth: usize) -> Value {
 mod conformance;
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod ci_feedback_probe {
-    #[test]
-    fn native_feedback_probe() {
-        assert_eq!(super::MAX_ID, 9_007_199_254_740_991);
-    }
-}

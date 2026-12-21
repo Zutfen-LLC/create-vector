@@ -26,7 +26,7 @@ pub(crate) fn unread_text(name: &str, why: Unread) -> String {
 
 /// Translate the stable template before inserting file data, which may itself contain placeholders.
 fn unread_text_with(name: &str, why: Unread, translate: impl FnOnce(&str) -> String) -> String {
-    let cap = (MAX_OPEN_BYTES >> 20).to_string();
+    let cap = (MAX_OPEN_BYTES / (1024 * 1024)).to_string();
     match why {
         Unread::NoSize => i18n::fmt(&translate("Couldn't read {name}: the browser didn't report its size"), &[("name", name)]),
         Unread::TooLarge { size } => i18n::fmt(
