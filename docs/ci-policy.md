@@ -120,4 +120,4 @@ same ref. Reusable cold/full calls have their own per-caller run namespace.
 read-only permissions and PR-only triggers. After changing those jobs, run
 `python3 scripts/ci-generate-pr-workflow.py`; both verdict paths check for drift.
 
-Qualification-only docs control (docs); do not merge this probe.
+Qualification-only docs control (successor); do not merge this probe.
