@@ -146,10 +146,13 @@ jobs:
           fi
           emit "web=$web"
 
-  # The browser release build and packaging, as release.yml ships it (fonts enrich release
-  # builds; without CRAFT_FONTS_DIR the web-fonts hook is a no-op and packaging still verifies).
-  # The gate's lint leg already wasm-checks the web set on every run (`cargo xtask ci` -> wasm);
+  # The browser release build and packaging, as release.yml ships it: optimized (-Oz via
+  # index.html) and font-equipped (craft-fonts at the release pin, CRAFT_FONTS_DIR). The
+  # gate's lint leg already wasm-checks the web set on every run (`cargo xtask ci` -> wasm);
   # this job adds the full Trunk release build, relative-URL validation and the zip.
+  # CARGO_BUILD_JOBS=2 bounds peak memory: cold optimized builds OOM-killed standard hosted
+  # runners at full parallelism and again inside wasm-opt -Oz during early #57 attempts
+  # (2026-12-20). Warm-cache runs take minutes; cold runs are allowed 120 min.
   web:
     # A cold Trunk release build here took 36-65+ min (no gate rolling entry exists on this
     # fork until a main gate run saves one); 60 min timed out twice. Warm runs take minutes.
@@ -166,6 +169,15 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # Same craft-fonts commit as release.yml and the gate, so the web build embeds the
+      # same faces (and licences) a release does.
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
           persist-credentials: false
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
@@ -184,28 +196,11 @@ jobs:
           align-environment: "true"
       - name: Install trunk
         uses: storytold/craft-common-actions/actions/install-trunk@main
-      # CI builds skip wasm-opt's -Oz pass: it OOM-kills the standard hosted runner
-      # (~60 s in, twice observed 2026-12-20; the release build keeps `z`). Level 0
-      # still validates the full Trunk build and packaging; the reported size is the
-      # unoptimized one. The index is restored afterwards.
-      - name: Downgrade wasm-opt for CI
-        run: |
-          set -x
-          INDEX=apps/vectorcraft-web/index.html
-          grep -n 'data-wasm-opt' "$INDEX" || true
-          cp "$INDEX" "$INDEX.orig"
-          sed -i.sed 's| data-wasm-opt="z"| data-wasm-opt="0"|g' "$INDEX"
-          rm -f "$INDEX.sed"
-          grep -n 'data-wasm-opt' "$INDEX" || true
-          if grep -q 'data-wasm-opt="z"' "$INDEX"; then
-            echo "::error::wasm-opt z still in index.html after downgrade"
-            exit 1
-          fi
       - name: Build and verify browser release
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CARGO_BUILD_JOBS: "2"
         run: packaging/web/package.sh
-      - name: Restore index.html
-        if: always()
-        run: mv -f apps/vectorcraft-web/index.html.orig apps/vectorcraft-web/index.html
       - name: Report package size
         if: success()
         run: |
