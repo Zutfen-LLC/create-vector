@@ -20,8 +20,9 @@ and web package. Vector has no nightly exception for a skipped selector or web p
 The gate's shard selection only removes shards a change cannot reach. Missing results,
 cancellation and unexpected skips are not a pass.
 
-The `web-first aggregate` job evaluates dependency results even after failures/skips, and
-rejects cancellation inside the check rather than conditionally skipping the required job.
+The `web-first aggregate` job uses `!cancelled()` as its only job condition. It evaluates
+failed/skipped dependencies without implicit `success()` filtering; a cancelled workflow
+cancels the check instead of letting an `always()` verdict continue.
 GitHub can treat a conditionally skipped job as passing for merge protection; PR label changes
 are therefore not CI triggers. Use explicit dispatch on the intended ref instead of `full-ci`:
 `gh workflow run ci.yml --ref <branch>` for full CI, or dispatch the specific Tier 3 workflow.
