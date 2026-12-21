@@ -15,7 +15,6 @@ GOOD = {
     "PLATFORMS_RESULT": "success",
     "PLATFORMS_WEB": "true",
     "EVENT_NAME": "pull_request",
-    "RUN_CANCELLED": "false",
 }
 
 
@@ -62,11 +61,6 @@ class TestWebFirstAggregate(unittest.TestCase):
         for event in ("push", "workflow_dispatch", "schedule", ""):
             with self.subTest(event=event):
                 self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
-
-    def test_cancelled_run_cannot_pass_even_with_green_legs(self):
-        for state in ("true", ""):
-            with self.subTest(state=state):
-                self.assertTrue(evaluate(RUN_CANCELLED=state))
 
     def test_vector_schedule_requires_web_and_selector(self):
         self.assertEqual(evaluate(EVENT_NAME="schedule"), [])

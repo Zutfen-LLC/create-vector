@@ -260,18 +260,17 @@ jobs:
       - name: Check Tier 1 legs
         if: ${{ always() }}
         env:
-          RUN_CANCELLED: ${{ cancelled() && 'true' || 'false' }}
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
           PLATFORMS_RESULT: ${{ needs.platforms.result }}
           PLATFORMS_WEB: ${{ needs.platforms.outputs.web }}
           EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci-web-first-aggregate.py
+      - name: Reject cancelled validation
+        if: ${{ cancelled() }}
         run: |
-          if [ "$RUN_CANCELLED" != false ]; then
-            echo '::error::web-first validation was cancelled'
-            exit 1
-          fi
-          python3 scripts/ci-web-first-aggregate.py
+          echo '::error::web-first validation was cancelled'
+          exit 1
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
