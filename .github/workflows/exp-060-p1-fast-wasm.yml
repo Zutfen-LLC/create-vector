@@ -1,0 +1,477 @@
+# CREATE-060-P1 disposable WASM build benchmark (experimental branch only).
+# Not a production workflow; does not run on main or pull_request.
+name: CREATE-060-P1 fast WASM experiment
+
+on:
+  push:
+    branches: [experiment/create-060-p1-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-060-p1-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PINNED_SOURCE_SHA: f53f88b5de869a8b51d350aee63f4837476bee1e
+  CRAFT_FONTS_SHA: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  arm-c-dev:
+    name: arm C development-profile baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy benchmark harness out of the branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench" "$RUNNER_TEMP/evidence"
+          cp -R bench/. "$RUNNER_TEMP/bench/"
+      - name: Pin product source to CREATE-060-P1 source SHA
+        run: |
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          {
+            echo "source_sha=$PINNED_SOURCE_SHA"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
+            echo "head_commit=$(git show -s --format='%H %ci %s' HEAD)"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "job=${GITHUB_JOB}"
+            echo "runner_image=$(cat /etc/os-release | tr '\n' ' ')"
+            echo "nproc=$(nproc)"
+            echo "kernel=$(uname -r)"
+          } > "$RUNNER_TEMP/evidence/source-identity.txt"
+          uname -a > "$RUNNER_TEMP/evidence/runner-uname.txt"
+          nproc >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          free -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          df -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          git --version >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          (command -v google-chrome && google-chrome --version) >> "$RUNNER_TEMP/evidence/runner-uname.txt" 2>&1 || true
+          (command -v chromedriver && chromedriver --version) >> "$RUNNER_TEMP/evidence/runner-uname.txt" 2>&1 || true
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/rust-cache@9014d705df242a74dcef8b0bc48eba5cb603a427
+        with:
+          cache-version: v2
+          job: gate
+          save-if: "false"
+          cache-workspace-crates: "true"
+          align-environment: "true"
+      - name: Record cache and tool state
+        run: |
+          {
+            echo "restored_entry=${CRAFT_CACHE_RESTORED_ENTRY:-}"
+            echo "cargo_home=${CARGO_HOME:-}"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            du -sh target 2>/dev/null || echo "target missing"
+            echo "wasm32_targets_in_restored_target=$(find target -maxdepth 3 -type d -name 'wasm32*' 2>/dev/null | wc -l)"
+          } > "$RUNNER_TEMP/evidence/cache-state.txt"
+          cat "$RUNNER_TEMP/evidence/cache-state.txt"
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - name: Add swap for wasm-opt
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || sudo swapon --fixpgsz /swapfile
+          free -h
+      - name: Prepare browser harness
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/pip" install --quiet --disable-pip-version-check playwright==1.66.0 pillow
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -z "$CHROME" ] && [ -x /opt/google/chrome/chrome ]; then CHROME=/opt/google/chrome/chrome; fi
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_preflight.py" --chrome "$CHROME" --out "$RUNNER_TEMP/evidence/browser-preflight.json"
+      - name: Dependency preparation (cargo fetch --locked)
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/deps-cargo-fetch.json" --log "$RUNNER_TEMP/evidence/deps-cargo-fetch.log" -- cargo fetch --locked
+      - name: Build arm C (development profile, no wasm-opt)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test "$(git -C .craft-fonts rev-parse HEAD)" = "$CRAFT_FONTS_SHA"
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/build.json" --log "$RUNNER_TEMP/evidence/build.log" --cwd "$PWD/apps/vectorcraft-web" -- trunk build --log trunk=debug --color never
+          python3 "$RUNNER_TEMP/bench/probe_trunk_log.py" "$RUNNER_TEMP/evidence/build.log" --out "$RUNNER_TEMP/evidence/trunk-stages.json"
+      - name: Record dist digests
+        run: |
+          (cd dist/web && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/evidence/dist-web-sha256.txt"
+          (cd dist/web && find . -type f -printf '%s %p\n' | sort -k2) > "$RUNNER_TEMP/evidence/dist-web-sizes.txt"
+          sha256sum Cargo.toml >> "$RUNNER_TEMP/evidence/source-identity.txt"
+      - name: Package arm C
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/package.json" --log "$RUNNER_TEMP/evidence/package.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/arm-c.zip"
+      - name: Verify arm C package, fonts and notices
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/verify.json" --log "$RUNNER_TEMP/evidence/verify.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3"' verify "$RUNNER_TEMP/arm-c.zip" "$RUNNER_TEMP/bench/verify_package.py" "$RUNNER_TEMP/evidence/package-verify.json"
+      - name: Existing packaged Chrome subpath startup smoke (arm C)
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/smoke.json" --log "$RUNNER_TEMP/evidence/smoke.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/arm-c.zip" vectorcraft .craft-fonts
+      - name: Representative browser editing/rendering regression (arm C)
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/journey.json" --log "$RUNNER_TEMP/evidence/journey.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_regression.py" --zip "$RUNNER_TEMP/arm-c.zip" --out "$RUNNER_TEMP/evidence/browser-arm-c" --chrome "$CHROME" --expect-text-size 12.0
+      - name: Upload compact arm C evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p1-arm-c-dev
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
+
+  arm-c-changed:
+    name: arm C changed-product sensitivity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy benchmark harness out of the branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench" "$RUNNER_TEMP/evidence"
+          cp -R bench/. "$RUNNER_TEMP/bench/"
+      - name: Pin product source to CREATE-060-P1 source SHA
+        run: |
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          {
+            echo "source_sha=$PINNED_SOURCE_SHA"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
+            echo "head_commit=$(git show -s --format='%H %ci %s' HEAD)"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "job=${GITHUB_JOB}"
+            echo "nproc=$(nproc)"
+            echo "kernel=$(uname -r)"
+          } > "$RUNNER_TEMP/evidence/source-identity.txt"
+          uname -a > "$RUNNER_TEMP/evidence/runner-uname.txt"
+          nproc >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          free -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          df -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          git --version >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          (command -v google-chrome && google-chrome --version) >> "$RUNNER_TEMP/evidence/runner-uname.txt" 2>&1 || true
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/rust-cache@9014d705df242a74dcef8b0bc48eba5cb603a427
+        with:
+          cache-version: v2
+          job: gate
+          save-if: "false"
+          cache-workspace-crates: "true"
+          align-environment: "true"
+      - name: Record cache and tool state
+        run: |
+          {
+            echo "restored_entry=${CRAFT_CACHE_RESTORED_ENTRY:-}"
+            echo "cargo_home=${CARGO_HOME:-}"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            du -sh target 2>/dev/null || echo "target missing"
+            echo "wasm32_targets_in_restored_target=$(find target -maxdepth 3 -type d -name 'wasm32*' 2>/dev/null | wc -l)"
+          } > "$RUNNER_TEMP/evidence/cache-state.txt"
+          cat "$RUNNER_TEMP/evidence/cache-state.txt"
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - name: Add swap for wasm-opt
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || sudo swapon --fixpgsz /swapfile
+          free -h
+      - name: Prepare browser harness
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/pip" install --quiet --disable-pip-version-check playwright==1.66.0 pillow
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -z "$CHROME" ] && [ -x /opt/google/chrome/chrome ]; then CHROME=/opt/google/chrome/chrome; fi
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_preflight.py" --chrome "$CHROME" --out "$RUNNER_TEMP/evidence/browser-preflight.json"
+      - name: Dependency preparation (cargo fetch --locked)
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/deps-cargo-fetch.json" --log "$RUNNER_TEMP/evidence/deps-cargo-fetch.log" -- cargo fetch --locked
+      - name: Apply benchmark-only changed-product sensitivity input
+        run: |
+          python3 "$RUNNER_TEMP/bench/apply_sensitivity_patch.py" crates/doc/src/text/char_style.rs --out "$RUNNER_TEMP/evidence/sensitivity-patch.json"
+          git diff --stat > "$RUNNER_TEMP/evidence/workspace-patch-stat.txt"
+      - name: Build changed-product arm C (development profile, no wasm-opt)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test "$(git -C .craft-fonts rev-parse HEAD)" = "$CRAFT_FONTS_SHA"
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/build.json" --log "$RUNNER_TEMP/evidence/build.log" --cwd "$PWD/apps/vectorcraft-web" -- trunk build --log trunk=debug --color never
+          python3 "$RUNNER_TEMP/bench/probe_trunk_log.py" "$RUNNER_TEMP/evidence/build.log" --out "$RUNNER_TEMP/evidence/trunk-stages.json"
+      - name: Record dist digests
+        run: |
+          (cd dist/web && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/evidence/dist-web-sha256.txt"
+          (cd dist/web && find . -type f -printf '%s %p\n' | sort -k2) > "$RUNNER_TEMP/evidence/dist-web-sizes.txt"
+          sha256sum Cargo.toml crates/doc/src/text/char_style.rs >> "$RUNNER_TEMP/evidence/source-identity.txt"
+      - name: Package changed-product arm C
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/package.json" --log "$RUNNER_TEMP/evidence/package.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/arm-c-changed.zip"
+      - name: Verify changed-product arm C package, fonts and notices
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/verify.json" --log "$RUNNER_TEMP/evidence/verify.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3"' verify "$RUNNER_TEMP/arm-c-changed.zip" "$RUNNER_TEMP/bench/verify_package.py" "$RUNNER_TEMP/evidence/package-verify.json"
+      - name: Existing packaged Chrome subpath startup smoke (changed arm C)
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/smoke.json" --log "$RUNNER_TEMP/evidence/smoke.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/arm-c-changed.zip" vectorcraft .craft-fonts
+      - name: Representative browser regression on changed product (expect size 13)
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/journey.json" --log "$RUNNER_TEMP/evidence/journey.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_regression.py" --zip "$RUNNER_TEMP/arm-c-changed.zip" --out "$RUNNER_TEMP/evidence/browser-arm-c-changed" --chrome "$CHROME" --expect-text-size 13.0
+      - name: Upload compact changed-product evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p1-arm-c-changed
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
+
+  arm-b-release-noopt-a-opt:
+    name: arm B release no-wasm-opt + arm A optimizer from shared intermediate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy benchmark harness out of the branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench" "$RUNNER_TEMP/evidence"
+          cp -R bench/. "$RUNNER_TEMP/bench/"
+      - name: Pin product source to CREATE-060-P1 source SHA
+        run: |
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          {
+            echo "source_sha=$PINNED_SOURCE_SHA"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
+            echo "head_commit=$(git show -s --format='%H %ci %s' HEAD)"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "job=${GITHUB_JOB}"
+            echo "nproc=$(nproc)"
+            echo "kernel=$(uname -r)"
+          } > "$RUNNER_TEMP/evidence/source-identity.txt"
+          uname -a > "$RUNNER_TEMP/evidence/runner-uname.txt"
+          nproc >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          free -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          df -h >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          git --version >> "$RUNNER_TEMP/evidence/runner-uname.txt"
+          (command -v google-chrome && google-chrome --version) >> "$RUNNER_TEMP/evidence/runner-uname.txt" 2>&1 || true
+          (command -v chromedriver && chromedriver --version) >> "$RUNNER_TEMP/evidence/runner-uname.txt" 2>&1 || true
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/rust-cache@9014d705df242a74dcef8b0bc48eba5cb603a427
+        with:
+          cache-version: v2
+          job: gate
+          save-if: "false"
+          cache-workspace-crates: "true"
+          align-environment: "true"
+      - name: Record cache and tool state
+        run: |
+          {
+            echo "restored_entry=${CRAFT_CACHE_RESTORED_ENTRY:-}"
+            echo "cargo_home=${CARGO_HOME:-}"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            du -sh target 2>/dev/null || echo "target missing"
+            echo "wasm32_targets_in_restored_target=$(find target -maxdepth 3 -type d -name 'wasm32*' 2>/dev/null | wc -l)"
+          } > "$RUNNER_TEMP/evidence/cache-state.txt"
+          cat "$RUNNER_TEMP/evidence/cache-state.txt"
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - name: Add swap for wasm-opt
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || sudo swapon --fixpgsz /swapfile
+          free -h
+      - name: Prepare browser harness
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/pip" install --quiet --disable-pip-version-check playwright==1.66.0 pillow
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -z "$CHROME" ] && [ -x /opt/google/chrome/chrome ]; then CHROME=/opt/google/chrome/chrome; fi
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_preflight.py" --chrome "$CHROME" --out "$RUNNER_TEMP/evidence/browser-preflight.json"
+      - name: Dependency preparation (cargo fetch --locked)
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/deps-cargo-fetch.json" --log "$RUNNER_TEMP/evidence/deps-cargo-fetch.log" -- cargo fetch --locked
+      - name: Build arm B (release compile/link + wasm-bindgen, omit only wasm-opt)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test "$(git -C .craft-fonts rev-parse HEAD)" = "$CRAFT_FONTS_SHA"
+          python3 "$RUNNER_TEMP/bench/patch_no_wasm_opt.py" apps/vectorcraft-web/index.html --out "$RUNNER_TEMP/evidence/arm-b-index-transform.json"
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/build-B.json" --log "$RUNNER_TEMP/evidence/build-B.log" --cwd "$PWD/apps/vectorcraft-web" -- trunk build --release --log trunk=debug --color never
+          python3 "$RUNNER_TEMP/bench/probe_trunk_log.py" "$RUNNER_TEMP/evidence/build-B.log" --out "$RUNNER_TEMP/evidence/trunk-stages-B.json"
+      - name: Record pre-optimization intermediate digests
+        run: |
+          {
+            echo "=== pre-optimization intermediate (post-wasm-bindgen, pre-wasm-opt) ==="
+            sha256sum dist/web/vectorcraft-web-*_bg.wasm dist/web/vectorcraft-plugin-worker_bg.wasm dist/web/index.html
+            stat -c '%s %n' dist/web/vectorcraft-web-*_bg.wasm dist/web/vectorcraft-plugin-worker_bg.wasm dist/web/index.html
+            echo "=== dist/web manifest ==="
+            (cd dist/web && find . -type f -print0 | sort -z | xargs -0 sha256sum)
+          } > "$RUNNER_TEMP/evidence/preopt-intermediate.txt"
+          cat "$RUNNER_TEMP/evidence/preopt-intermediate.txt"
+      - name: Package arm B (no wasm-opt)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/package-B.json" --log "$RUNNER_TEMP/evidence/package-B.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/arm-b.zip"
+          sha256sum "$RUNNER_TEMP/arm-b.zip"
+          stat -c '%s %n' "$RUNNER_TEMP/arm-b.zip"
+      - name: Verify arm B package, fonts and notices (experimental size recorded, not enforced)
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/verify-B.json" --log "$RUNNER_TEMP/evidence/verify-B.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3"' verify "$RUNNER_TEMP/arm-b.zip" "$RUNNER_TEMP/bench/verify_package.py" "$RUNNER_TEMP/evidence/package-verify-B.json"
+      - name: Existing packaged Chrome subpath startup smoke (arm B)
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/smoke-B.json" --log "$RUNNER_TEMP/evidence/smoke-B.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/arm-b.zip" vectorcraft .craft-fonts
+      - name: Representative browser editing/rendering regression (arm B)
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/journey-B.json" --log "$RUNNER_TEMP/evidence/journey-B.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_regression.py" --zip "$RUNNER_TEMP/arm-b.zip" --out "$RUNNER_TEMP/evidence/browser-arm-b" --chrome "$CHROME" --expect-text-size 12.0
+      - name: Fetch pinned wasm-opt version_133 (Trunk's exact binaryen release)
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/fetch-wasm-opt.json" --log "$RUNNER_TEMP/evidence/fetch-wasm-opt.log" -- bash -ec '
+            set -euo pipefail
+            mkdir -p "$1"
+            curl -fsSL --retry 3 -o "$1/binaryen.tar.gz" https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
+            echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $1/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf "$1/binaryen.tar.gz" -C "$1" binaryen-version_133/bin/wasm-opt
+            echo "8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b  $1/binaryen-version_133/bin/wasm-opt" | sha256sum -c -
+            "$1/binaryen-version_133/bin/wasm-opt" --version
+          ' fetch-wasm-opt "$RUNNER_TEMP/wasm-opt"
+          echo "WASM_OPT=$RUNNER_TEMP/wasm-opt/binaryen-version_133/bin/wasm-opt" >> "$GITHUB_ENV"
+      - name: Reconstruct arm A from verified B intermediate (production wasm-opt -Oz)
+        run: |
+          test "$WASM_OPT" = "$RUNNER_TEMP/wasm-opt/binaryen-version_133/bin/wasm-opt"
+          python3 "$RUNNER_TEMP/bench/arm_a_opt.py" --site "$PWD/dist/web" --wasm-opt "$WASM_OPT" --out-dir "$RUNNER_TEMP/arm-a-opt" --out "$RUNNER_TEMP/evidence/arm-a-opt.json" --log-dir "$RUNNER_TEMP/evidence"
+      - name: Package arm A (production-equivalent optimized site)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/package-A.json" --log "$RUNNER_TEMP/evidence/package-A.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/arm-a.zip"
+          sha256sum "$RUNNER_TEMP/arm-a.zip"
+          stat -c '%s %n' "$RUNNER_TEMP/arm-a.zip"
+      - name: Verify arm A package, fonts, notices and 100 MiB distribution limit
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/verify-A.json" --log "$RUNNER_TEMP/evidence/verify-A.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3" --enforce-limit' verify "$RUNNER_TEMP/arm-a.zip" "$RUNNER_TEMP/bench/verify_package.py" "$RUNNER_TEMP/evidence/package-verify-A.json"
+      - name: Existing packaged Chrome subpath startup smoke (arm A)
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          python3 "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/smoke-A.json" --log "$RUNNER_TEMP/evidence/smoke-A.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/arm-a.zip" vectorcraft .craft-fonts
+      - name: Representative browser editing/rendering regression (arm A)
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/timed.py" --out "$RUNNER_TEMP/evidence/journey-A.json" --log "$RUNNER_TEMP/evidence/journey-A.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench/browser_regression.py" --zip "$RUNNER_TEMP/arm-a.zip" --out "$RUNNER_TEMP/evidence/browser-arm-a" --chrome "$CHROME" --expect-text-size 12.0
+      - name: Upload compact arm A/B evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p1-arm-b-a
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
