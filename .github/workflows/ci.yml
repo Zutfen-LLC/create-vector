@@ -100,7 +100,7 @@ jobs:
       # and builds everything from source.
       cache-workspace-crates: true
       cache-replace: true
-      cold-build: ${{ (github.event_name == 'schedule' || inputs.cold_full) }}
+      cold-build: ${{ (github.event_name == 'schedule' || inputs.cold_full == true) }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
