@@ -1,6 +1,19 @@
 # CREATE-060-P3 — Frozen protocol: independent WASM cache qualification
 
 Frozen before any scored hosted run (local feasibility only until freeze).
+
+Pre-scoring amendment 2026-12-22 (before any cache save or scored
+result; run 51177263061 cancelled unscored): local inventory with the
+pinned toolchain showed (1) cargo 1.100.0 uses
+`target/wasm32-unknown-unknown/release/build/<crate>/<hash>/{fingerprint,out}`
+— there is no `release/deps` or `release/.fingerprint` — so fingerprint
+evidence hashes `build/*/fingerprint/` files; (2) the release target's
+measured zstd-19 compressed size is 775,135,474 B on 4,220,825,992 B raw
+(ratio 0.18, not the assumed 0.5), so the quota guard now measures the
+actual compressed size of release+registry in J1 and saves only when it
+fits the remaining quota with margin. The cancelled run (J1 partial,
+~35 min) is excluded from scoring and reported as aborted. Budget and
+verdict rules unchanged.
 Tracking: Zutfen-LLC/create#60 (Phase 3), cross-reference #58.
 Primary repo: Zutfen-LLC/create-vector. Photo deferred until Vector review.
 This is disposable experiment evidence. It grants no merge, release,

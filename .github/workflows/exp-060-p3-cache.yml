@@ -151,7 +151,7 @@ jobs:
           cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", str(pathlib.Path.home() / ".cargo")))
           inv = {
               "release_target": tree_bytes(ws / "target/wasm32-unknown-unknown/release"),
-              "release_deps_bytes": tree_bytes(ws / "target/wasm32-unknown-unknown/release/deps")["bytes"],
+              "release_build_bytes": tree_bytes(ws / "target/wasm32-unknown-unknown/release/build")["bytes"],
               "registry": tree_bytes(cargo_home / "registry"),
               "staging_site": tree_bytes(ws / "dist/web"),
               "cargo_home": str(cargo_home),
@@ -233,7 +233,7 @@ jobs:
             --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
             --key-input "binaryen_version=version_133" --key-input "wasm_opt_args=-Oz" \
             --key-input "wasm_opt_sha=8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b"
-          python3 "$CM" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/p3-meta/fingerprints.json" || true
+          python3 "$RUNNER_TEMP/bench-p3/fingerprint_hashes.py" target/wasm32-unknown-unknown/release > "$RUNNER_TEMP/p3-meta/fingerprints.json" || true
           cp "$RUNNER_TEMP/evidence/keys.json" "$RUNNER_TEMP/p3-meta/j1-keys.json"
           cp "$RUNNER_TEMP/evidence/inventory.json" "$RUNNER_TEMP/p3-meta/j1-inventory.json"
           {
@@ -248,14 +248,23 @@ jobs:
         id: guard
         run: |
           set -euo pipefail
-          python3 - "$RUNNER_TEMP/evidence/inventory.json" "$RUNNER_TEMP/evidence/quota-guard.json" <<'PY'
+          # Measure the exact compressed size (local ratio was 0.18; do not estimate).
+          COMPRESSED=$(tar -cf - target/wasm32-unknown-unknown/release -C "$HOME/.cargo" registry 2>/dev/null | zstd -19 -q -T0 | wc -c | tr -d ' ')
+          echo "measured_compressed_bytes=$COMPRESSED"
+          USAGE_BYTES=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/cache/usage" 2>/dev/null \
+            | python3 -c "import json,sys; print(json.load(sys.stdin).get('active_caches_size_in_bytes', 7626452520))" || echo 7626452520)
+          echo "usage_bytes=$USAGE_BYTES (preflight fallback 7626452520)"
+          python3 - "$RUNNER_TEMP/evidence/inventory.json" "$RUNNER_TEMP/evidence/quota-guard.json" "$COMPRESSED" "$USAGE_BYTES" <<'PY'
           import json, pathlib, sys
           inv = json.loads(pathlib.Path(sys.argv[1]).read_text())
           raw = inv["release_target"]["bytes"] + inv["registry"]["bytes"]
-          est = int(raw * 0.5)  # conservative compressed estimate (native gate ratio ~0.39)
-          remaining = 10_000_000_000 - 7_626_452_520  # preflight usage; drift only shrinks headroom
-          save = est < remaining
-          out = {"raw_deps_bytes": raw, "compressed_est": est, "assumed_remaining": remaining, "deps_saved": save}
+          compressed = int(sys.argv[3]); usage = int(sys.argv[4])
+          remaining = 10_000_000_000 - usage
+          # 20% margin covers staging+opt entries (~200 MB) and usage drift.
+          save = compressed < int(remaining * 0.8)
+          out = {"raw_deps_bytes": raw, "compressed_measured": compressed,
+                 "usage_bytes": usage, "remaining_quota": remaining, "deps_saved": save}
           pathlib.Path(sys.argv[2]).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
           print(json.dumps(out, indent=1, sort_keys=True))
           PY
@@ -378,7 +387,7 @@ jobs:
           python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/cargo-fresh.json" --log "$RUNNER_TEMP/evidence/cargo-fresh.log" -- bash -ec 'cargo build --release --locked --target wasm32-unknown-unknown -v --manifest-path apps/vectorcraft-web/Cargo.toml && cargo build --release --locked --target wasm32-unknown-unknown -v --manifest-path apps/vectorcraft-plugin-worker/Cargo.toml'
           echo "Compiling lines: $(grep -c '^ *Compiling' "$RUNNER_TEMP/evidence/cargo-fresh.log" || true)" | tee -a "$RUNNER_TEMP/evidence/restore-outcomes.txt"
           echo "Fresh lines: $(grep -c '^ *Fresh' "$RUNNER_TEMP/evidence/cargo-fresh.log" || true)" | tee -a "$RUNNER_TEMP/evidence/restore-outcomes.txt"
-          python3 "$RUNNER_TEMP/bench-p3/cache_manifest.py" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/evidence/fingerprints-j2.json" || true
+          python3 "$RUNNER_TEMP/bench-p3/fingerprint_hashes.py" target/wasm32-unknown-unknown/release > "$RUNNER_TEMP/evidence/fingerprints-j2.json" || true
           python3 - "$RUNNER_TEMP/p3-meta/fingerprints.json" "$RUNNER_TEMP/evidence/fingerprints-j2.json" <<'PY'
           import json, sys
           a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
@@ -606,7 +615,7 @@ jobs:
           } | tee -a "$RUNNER_TEMP/evidence/invalidation.txt"
           test "${{ steps.restore-staging-new.outputs.cache-hit }}" != "true"
           test "${{ steps.restore-opt-new.outputs.cache-hit }}" != "true"
-          python3 "$RUNNER_TEMP/bench-p3/cache_manifest.py" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/evidence/fingerprints-j3.json" || true
+          python3 "$RUNNER_TEMP/bench-p3/fingerprint_hashes.py" target/wasm32-unknown-unknown/release > "$RUNNER_TEMP/evidence/fingerprints-j3.json" || true
       - name: Package, verify, smoke and browser regression (changed, expect 13.0pt)
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
