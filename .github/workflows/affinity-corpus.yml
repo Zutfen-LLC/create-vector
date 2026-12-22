@@ -7,13 +7,22 @@ on:
   pull_request:
     paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      reusable:
+        description: Isolate reusable callers from standalone supersession
+        type: boolean
+        required: true
+      cold-build:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: affinity-corpus-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.reusable && format('affinity-reusable-{0}', github.run_id) || format('affinity-standalone-{0}', github.ref) }}
+  cancel-in-progress: ${{ !inputs.reusable }}
 
 jobs:
   affinity3:
@@ -32,6 +41,7 @@ jobs:
         CARGO_PROFILE_TEST_DEBUG=0
       # Its own cache, apart from ci.yml's gate.
       cache-version: v1-affinity
+      cold-build: ${{ inputs.cold-build || false }}
       command: |
         # Pinned and checksum-verified corpus.
         cargo xtask corpus --affinity

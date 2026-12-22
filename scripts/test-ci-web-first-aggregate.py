@@ -15,6 +15,12 @@ GOOD = {
     "PLATFORMS_RESULT": "success",
     "PLATFORMS_WEB": "true",
     "EVENT_NAME": "pull_request",
+    "PR_ACTION": "synchronize",
+    "PR_DRAFT": "false",
+    "LIVE_PR_RESULT": "success",
+    "FAST_RESULT": "skipped",
+    "AFFINITY_RESULT": "skipped",
+    "SCOPE": "full",
 }
 
 
@@ -29,7 +35,7 @@ class TestWebFirstAggregate(unittest.TestCase):
         self.assertEqual(evaluate(), [])
 
     def test_docs_only_web_skip_passes(self):
-        self.assertEqual(evaluate(WEB_RESULT="skipped", PLATFORMS_WEB="false"), [])
+        self.assertEqual(evaluate(WEB_RESULT="skipped", PLATFORMS_WEB="false", SCOPE="docs"), [])
 
     def test_web_skipped_when_selected_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="skipped"))
@@ -63,9 +69,16 @@ class TestWebFirstAggregate(unittest.TestCase):
                 self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
 
     def test_vector_schedule_requires_web_and_selector(self):
-        self.assertEqual(evaluate(EVENT_NAME="schedule"), [])
-        self.assertTrue(evaluate(EVENT_NAME="schedule", PLATFORMS_RESULT="skipped",
+        self.assertEqual(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success"), [])
+        self.assertTrue(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success", PLATFORMS_RESULT="skipped",
                                  PLATFORMS_WEB="", WEB_RESULT="skipped"))
+
+    def test_cold_full_requires_affinity(self):
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertEqual(evaluate(EVENT_NAME=event, COLD_FULL="true", AFFINITY_RESULT="success"), [])
+            for result in ("", "skipped", "failure", "cancelled"):
+                with self.subTest(event=event, result=result):
+                    self.assertTrue(evaluate(EVENT_NAME=event, COLD_FULL="true", AFFINITY_RESULT=result))
 
     def test_web_failure_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="failure"))
@@ -84,6 +97,25 @@ class TestWebFirstAggregate(unittest.TestCase):
 
     def test_gate_failure_fails(self):
         self.assertTrue(evaluate(GATE_RESULT="failure"))
+
+
+    def test_only_live_ready_event_with_exact_head_can_qualify(self):
+        self.assertEqual(evaluate(PR_ACTION="ready_for_review"), [])
+        for kw in ({"PR_DRAFT": "true", "FAST_RESULT": "success"},
+                   {"PR_DRAFT": ""}, {"PR_ACTION": "converted_to_draft"},
+                   {"PR_ACTION": "labeled"}, {"LIVE_PR_RESULT": "failure"},
+                   {"LIVE_PR_RESULT": "skipped"}, {"LIVE_PR_RESULT": "cancelled"},
+                   {"LIVE_PR_RESULT": ""}, {"FAST_RESULT": "success"},
+                   {"FAST_RESULT": ""}, {"SCOPE": "unknown"},
+                   {"SCOPE": "docs", "PLATFORMS_WEB": "true"}):
+            with self.subTest(**kw):
+                self.assertTrue(evaluate(**kw))
+
+    def test_docs_or_ci_logic_do_not_excuse_missing_native_gate(self):
+        for scope in ("docs", "ci-logic"):
+            self.assertEqual(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped"), [])
+            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", GATE_RESULT="skipped"))
+            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", EVENT_NAME="schedule"))
 
 
 if __name__ == "__main__":
