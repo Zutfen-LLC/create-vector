@@ -1,0 +1,646 @@
+# CREATE-060-P3 disposable WASM cache qualification (experimental branch only).
+# Not production CI; does not run on main or pull_request. Protocol: bench-p3/PROTOCOL.md.
+name: CREATE-060-P3 cache experiment
+
+on:
+  push:
+    branches: [experiment/create-060-p3-cache]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: create-060-p3-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PINNED_SOURCE_SHA: 47ef99921e77a347db23d02db585f0068ea2e68d
+  CRAFT_FONTS_SHA: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  j1-cold-populate:
+    name: J1 cold build + populate caches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    outputs:
+      deps_key: ${{ steps.keys.outputs.deps_key }}
+      staging_key: ${{ steps.keys.outputs.staging_key }}
+      opt_key: ${{ steps.keys.outputs.opt_key }}
+      preopt_main_sha: ${{ steps.keys.outputs.preopt_main_sha }}
+      preopt_worker_sha: ${{ steps.keys.outputs.preopt_worker_sha }}
+      deps_saved: ${{ steps.guard.outputs.deps_saved }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy P3 harness and pin product source
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-p3" "$RUNNER_TEMP/evidence"
+          cp -R bench-p3/. "$RUNNER_TEMP/bench-p3/"
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          {
+            echo "source_sha=$PINNED_SOURCE_SHA"
+            echo "tree_sha=$(git rev-parse 'HEAD^{tree}')"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "runner_image=$(head -1 /etc/os-release)"
+            echo "nproc=$(nproc)"
+            free -h | head -2
+            df -h / | tail -1
+          } > "$RUNNER_TEMP/evidence/source-identity.txt"
+          cat "$RUNNER_TEMP/evidence/source-identity.txt"
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - name: Add swap for wasm-opt
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile || sudo swapon --fixpgsz /swapfile
+          free -h
+      - name: Normalize source mtimes to pinned commit time
+        run: python3 "$RUNNER_TEMP/bench-p3/set_mtimes.py" "$PWD" | tee "$RUNNER_TEMP/evidence/mtimes.txt"
+      - name: Fetch dependencies (timed)
+        run: python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/fetch.json" --log "$RUNNER_TEMP/evidence/fetch.log" -- cargo fetch --locked
+      - name: Disable only wasm-opt in index.html (Phase 1 arm-B transform)
+        run: python3 "$RUNNER_TEMP/bench-p3/p1/patch_no_wasm_opt.py" apps/vectorcraft-web/index.html --out "$RUNNER_TEMP/evidence/noopt-patch.json"
+      - name: "Cold release build: cargo + wasm-bindgen + staging (timed)"
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/build.json" --log "$RUNNER_TEMP/evidence/build.log" --cwd "$PWD/apps/vectorcraft-web" -- trunk build --release --log trunk=debug --color never
+          python3 "$RUNNER_TEMP/bench-p3/p1/probe_trunk_log.py" "$RUNNER_TEMP/evidence/build.log" --out "$RUNNER_TEMP/evidence/trunk-stages.json"
+          cat "$RUNNER_TEMP/evidence/trunk-stages.json"
+          ls -la dist/web/
+      - name: Snapshot pre-optimization staging and record digests
+        run: |
+          mkdir -p "$RUNNER_TEMP/p3-staging-save"
+          cp -R dist/web/. "$RUNNER_TEMP/p3-staging-save/"
+          python3 - "$RUNNER_TEMP/evidence/keys.json" "${{ github.workspace }}" <<'PY'
+          import hashlib, json, subprocess, sys, pathlib
+          ws = pathlib.Path(sys.argv[2])
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for c in iter(lambda: f.read(1 << 20), b""): h.update(c)
+              return h.hexdigest()
+          def shas(s): return hashlib.sha256(s.encode()).hexdigest()
+          site = ws / "dist/web"
+          mains = sorted(site.glob("vectorcraft-web-*_bg.wasm"))
+          assert len(mains) == 1, mains
+          worker = site / "vectorcraft-plugin-worker_bg.wasm"
+          keys = {
+              "preopt_main_sha": sha(mains[0]),
+              "preopt_worker_sha": sha(worker),
+              "preopt_main_file": mains[0].name,
+              "rustc_vv_sha": shas(subprocess.check_output(["rustc", "-vV"], text=True)),
+              "lock_sha": sha(ws / "Cargo.lock"),
+              "cargo_config_sha": sha(ws / ".cargo/config.toml"),
+              "root_manifest_sha": sha(ws / "Cargo.toml"),
+              "cargo_toml_profile": subprocess.check_output(
+                  ["python3", "-c", "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['profile']['release'])"]).decode().strip(),
+              "target_wasm_sha": {},
+          }
+          tdir = ws / "target/wasm32-unknown-unknown/release"
+          for p in sorted(tdir.glob("*.wasm")):
+              keys["target_wasm_sha"][p.name] = sha(p)
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(keys, indent=1, sort_keys=True) + "\n")
+          print(json.dumps(keys, indent=1, sort_keys=True))
+          PY
+          cat "$RUNNER_TEMP/evidence/keys.json"
+      - name: Inventory target and registry sizes
+        run: |
+          python3 - "$RUNNER_TEMP/evidence/inventory.json" "${{ github.workspace }}" <<'PY'
+          import json, os, pathlib, sys
+          ws = pathlib.Path(sys.argv[2])
+          def tree_bytes(p):
+              total = 0; count = 0
+              for dp, _, fns in os.walk(p):
+                  for fn in fns:
+                      fp = os.path.join(dp, fn)
+                      if not os.path.islink(fp):
+                          total += os.path.getsize(fp); count += 1
+              return {"bytes": total, "files": count}
+          cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", str(pathlib.Path.home() / ".cargo")))
+          inv = {
+              "release_target": tree_bytes(ws / "target/wasm32-unknown-unknown/release"),
+              "release_deps_bytes": tree_bytes(ws / "target/wasm32-unknown-unknown/release/deps")["bytes"],
+              "registry": tree_bytes(cargo_home / "registry"),
+              "staging_site": tree_bytes(ws / "dist/web"),
+              "cargo_home": str(cargo_home),
+          }
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(inv, indent=1, sort_keys=True) + "\n")
+          print(json.dumps(inv, indent=1, sort_keys=True))
+          PY
+      - name: Fetch pinned wasm-opt version_133
+        run: |
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/fetch-opt.json" --log "$RUNNER_TEMP/evidence/fetch-opt.log" -- bash -ec '
+            set -euo pipefail
+            mkdir -p "$1"
+            curl -fsSL --retry 3 -o "$1/binaryen.tar.gz" https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz
+            echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $1/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf "$1/binaryen.tar.gz" -C "$1" binaryen-version_133/bin/wasm-opt
+            echo "8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b  $1/binaryen-version_133/bin/wasm-opt" | sha256sum -c -
+            "$1/binaryen-version_133/bin/wasm-opt" --version
+          ' fetch-wasm-opt "$RUNNER_TEMP/wasm-opt"
+          echo "WASM_OPT=$RUNNER_TEMP/wasm-opt/binaryen-version_133/bin/wasm-opt" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/wasm-opt/binaryen-version_133/bin/wasm-opt" \
+            "$RUNNER_TEMP/p3-staging-save"/*.wasm | tee "$RUNNER_TEMP/evidence/opt-inputs.txt"
+      - name: Run production wasm-opt -Oz on staging snapshot (timed per file by arm_a_opt)
+        run: |
+          mkdir -p "$RUNNER_TEMP/p3-opt-site"
+          cp -R "$RUNNER_TEMP/p3-staging-save/." "$RUNNER_TEMP/p3-opt-site/"
+          cd "$RUNNER_TEMP/bench-p3/p1"
+          python3 arm_a_opt.py --site "$RUNNER_TEMP/p3-opt-site" --wasm-opt "$WASM_OPT" \
+            --wasm-opt-sha256 8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b \
+            --out-dir "$RUNNER_TEMP/p3-opt-out" --out "$RUNNER_TEMP/evidence/arm-opt.json" --log-dir "$RUNNER_TEMP/evidence"
+          mkdir -p "$RUNNER_TEMP/p3-opt-save"
+          cp "$RUNNER_TEMP/p3-opt-site/index.html" "$RUNNER_TEMP/p3-opt-save/"
+          cp "$RUNNER_TEMP/p3-opt-site"/*.wasm "$RUNNER_TEMP/p3-opt-save/"
+          ls -la "$RUNNER_TEMP/p3-opt-save"
+      - name: Compute cache keys and write manifests
+        id: keys
+        run: |
+          set -euo pipefail
+          CM="$RUNNER_TEMP/bench-p3/cache_manifest.py"
+          mkdir -p "$RUNNER_TEMP/p3-meta"
+          python3 - "$RUNNER_TEMP/evidence/keys.json" "$RUNNER_TEMP/evidence/tool-versions.json" <<'PY'
+          import hashlib, json, pathlib, re, subprocess, sys, tomllib
+          keys = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          bindgen = next(p["version"] for p in lock["package"] if p["name"] == "wasm-bindgen")
+          trunk_v = subprocess.check_output(["trunk", "--version"], text=True).strip()
+          trunk_ver = re.search(r"trunk ([0-9.]+)", trunk_v).group(1)
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for c in iter(lambda: f.read(1 << 20), b""): h.update(c)
+              return h.hexdigest()
+          tv = {"bindgen_version": bindgen, "trunk_version": trunk_ver,
+                "index_patched_sha": sha("apps/vectorcraft-web/index.html"),
+                "trunk_toml_sha": sha("apps/vectorcraft-web/Trunk.toml")}
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(tv, indent=1, sort_keys=True) + "\n")
+          keys.update(tv)
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(keys, indent=1, sort_keys=True) + "\n")
+          print(json.dumps(tv, indent=1, sort_keys=True))
+          PY
+          K="$RUNNER_TEMP/evidence/keys.json"
+          g() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$K" "$1"; }
+          DEPS_KEY=$(python3 "$CM" key deps \
+            --key-input "rustc_vv_sha=$(g rustc_vv_sha)" --key-input "lock_sha=$(g lock_sha)" \
+            --key-input "cargo_config_sha=$(g cargo_config_sha)" --key-input "root_manifest_sha=$(g root_manifest_sha)" \
+            --key-input "target=wasm32-unknown-unknown" --key-input "profile=release")
+          STAGING_KEY=$(python3 "$CM" key staging \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "bindgen_version=$(g bindgen_version)" --key-input "trunk_version=$(g trunk_version)" \
+            --key-input "index_sha=$(g index_patched_sha)" --key-input "trunk_toml_sha=$(g trunk_toml_sha)")
+          OPT_KEY=$(python3 "$CM" key opt \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "binaryen_version=version_133" --key-input "wasm_opt_args=-Oz" \
+            --key-input "wasm_opt_sha=8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b")
+          python3 "$CM" make-tree staging "$RUNNER_TEMP/p3-meta/staging-manifest.json" "$RUNNER_TEMP/p3-staging-save" \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "bindgen_version=$(g bindgen_version)" --key-input "trunk_version=$(g trunk_version)" \
+            --key-input "index_sha=$(g index_patched_sha)" --key-input "trunk_toml_sha=$(g trunk_toml_sha)"
+          python3 "$CM" make-tree opt "$RUNNER_TEMP/p3-meta/opt-manifest.json" "$RUNNER_TEMP/p3-opt-save" \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "binaryen_version=version_133" --key-input "wasm_opt_args=-Oz" \
+            --key-input "wasm_opt_sha=8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b"
+          python3 "$CM" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/p3-meta/fingerprints.json" || true
+          cp "$RUNNER_TEMP/evidence/keys.json" "$RUNNER_TEMP/p3-meta/j1-keys.json"
+          cp "$RUNNER_TEMP/evidence/inventory.json" "$RUNNER_TEMP/p3-meta/j1-inventory.json"
+          {
+            echo "deps_key=$DEPS_KEY"
+            echo "staging_key=$STAGING_KEY"
+            echo "opt_key=$OPT_KEY"
+            echo "preopt_main_sha=$(g preopt_main_sha)"
+            echo "preopt_worker_sha=$(g preopt_worker_sha)"
+          } >> "$GITHUB_OUTPUT"
+          echo "deps_key=$DEPS_KEY staging_key=$STAGING_KEY opt_key=$OPT_KEY" | tee "$RUNNER_TEMP/evidence/cache-keys.txt"
+      - name: Quota guard for deps cache (never force production eviction silently)
+        id: guard
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/evidence/inventory.json" "$RUNNER_TEMP/evidence/quota-guard.json" <<'PY'
+          import json, pathlib, sys
+          inv = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          raw = inv["release_target"]["bytes"] + inv["registry"]["bytes"]
+          est = int(raw * 0.5)  # conservative compressed estimate (native gate ratio ~0.39)
+          remaining = 10_000_000_000 - 7_626_452_520  # preflight usage; drift only shrinks headroom
+          save = est < remaining
+          out = {"raw_deps_bytes": raw, "compressed_est": est, "assumed_remaining": remaining, "deps_saved": save}
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+          print(json.dumps(out, indent=1, sort_keys=True))
+          PY
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))['deps_saved'] else 1)" "$RUNNER_TEMP/evidence/quota-guard.json"; then
+            echo "deps_saved=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deps_saved=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::deps cache exceeds assumed quota headroom; saving staging+opt only"
+          fi
+      - name: Save deps cache (experimental namespace)
+        if: steps.guard.outputs.deps_saved == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/wasm32-unknown-unknown/release
+            ~/.cargo/registry
+            ${{ runner.temp }}/p3-meta
+          key: ${{ steps.keys.outputs.deps_key }}-run${{ github.run_id }}
+      - name: Save staging cache (experimental namespace)
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ runner.temp }}/p3-staging-save
+            ${{ runner.temp }}/p3-meta/staging-manifest.json
+          key: ${{ steps.keys.outputs.staging_key }}-run${{ github.run_id }}
+      - name: Save opt cache (experimental namespace)
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ runner.temp }}/p3-opt-save
+            ${{ runner.temp }}/p3-meta/opt-manifest.json
+          key: ${{ steps.keys.outputs.opt_key }}-run${{ github.run_id }}
+      - name: Upload compact J1 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p3-j1
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
+
+  j2-warm-same:
+    name: J2 warm same-source reuse
+    needs: j1-cold-populate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy P3 harness and pin product source
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-p3" "$RUNNER_TEMP/evidence"
+          cp -R bench-p3/. "$RUNNER_TEMP/bench-p3/"
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Normalize source mtimes to pinned commit time
+        run: python3 "$RUNNER_TEMP/bench-p3/set_mtimes.py" "$PWD" | tee "$RUNNER_TEMP/evidence/mtimes.txt"
+      - name: Restore deps cache (timed by step duration)
+        if: needs.j1-cold-populate.outputs.deps_saved == 'true'
+        id: restore-deps
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/wasm32-unknown-unknown/release
+            ~/.cargo/registry
+            ${{ runner.temp }}/p3-meta
+          key: ${{ needs.j1-cold-populate.outputs.deps_key }}-run${{ github.run_id }}
+      - name: Restore staging cache
+        id: restore-staging
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ runner.temp }}/p3-staging-save
+            ${{ runner.temp }}/p3-meta/staging-manifest.json
+          key: ${{ needs.j1-cold-populate.outputs.staging_key }}-run${{ github.run_id }}
+      - name: Restore opt cache
+        id: restore-opt
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ runner.temp }}/p3-opt-save
+            ${{ runner.temp }}/p3-meta/opt-manifest.json
+          key: ${{ needs.j1-cold-populate.outputs.opt_key }}-run${{ github.run_id }}
+      - name: Record restore outcomes and prove cargo freshness (deps reuse)
+        if: needs.j1-cold-populate.outputs.deps_saved == 'true'
+        run: |
+          set -euo pipefail
+          {
+            echo "deps_cache_hit=${{ steps.restore-deps.outputs.cache-hit }}"
+            echo "staging_cache_hit=${{ steps.restore-staging.outputs.cache-hit }}"
+            echo "opt_cache_hit=${{ steps.restore-opt.outputs.cache-hit }}"
+            echo "expected_preopt_main=${{ needs.j1-cold-populate.outputs.preopt_main_sha }}"
+            echo "expected_preopt_worker=${{ needs.j1-cold-populate.outputs.preopt_worker_sha }}"
+          } > "$RUNNER_TEMP/evidence/restore-outcomes.txt"
+          cat "$RUNNER_TEMP/evidence/restore-outcomes.txt"
+          test "${{ steps.restore-deps.outputs.cache-hit }}" = "true"
+          test "${{ steps.restore-staging.outputs.cache-hit }}" = "true"
+          test "${{ steps.restore-opt.outputs.cache-hit }}" = "true"
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/cargo-fresh.json" --log "$RUNNER_TEMP/evidence/cargo-fresh.log" -- bash -ec 'cargo build --release --locked --target wasm32-unknown-unknown -v --manifest-path apps/vectorcraft-web/Cargo.toml && cargo build --release --locked --target wasm32-unknown-unknown -v --manifest-path apps/vectorcraft-plugin-worker/Cargo.toml'
+          echo "Compiling lines: $(grep -c '^ *Compiling' "$RUNNER_TEMP/evidence/cargo-fresh.log" || true)" | tee -a "$RUNNER_TEMP/evidence/restore-outcomes.txt"
+          echo "Fresh lines: $(grep -c '^ *Fresh' "$RUNNER_TEMP/evidence/cargo-fresh.log" || true)" | tee -a "$RUNNER_TEMP/evidence/restore-outcomes.txt"
+          python3 "$RUNNER_TEMP/bench-p3/cache_manifest.py" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/evidence/fingerprints-j2.json" || true
+          python3 - "$RUNNER_TEMP/p3-meta/fingerprints.json" "$RUNNER_TEMP/evidence/fingerprints-j2.json" <<'PY'
+          import json, sys
+          a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
+          print(f"fingerprint files j1={len(a)} j2={len(b)} identical={a == b}")
+          PY
+      - name: Verify staging and opt manifests (fail-closed) + negative controls
+        run: |
+          set -euo pipefail
+          CM="$RUNNER_TEMP/bench-p3/cache_manifest.py"
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/verify-caches.json" --log "$RUNNER_TEMP/evidence/verify-caches.log" -- bash -ec '
+            set -euo pipefail
+            python3 "$1" verify "$2/staging-manifest.json" "$3/p3-staging-save"
+            python3 "$1" verify "$2/opt-manifest.json" "$3/p3-opt-save"
+          ' verify "$CM" "$RUNNER_TEMP/p3-meta" "$RUNNER_TEMP"
+          # Negative control 1: one corrupted byte in a copy must REJECT.
+          mkdir -p "$RUNNER_TEMP/corrupt-copy"
+          cp -R "$RUNNER_TEMP/p3-opt-save/." "$RUNNER_TEMP/corrupt-copy/"
+          python3 - "$RUNNER_TEMP/corrupt-copy" <<'PY'
+          import pathlib, sys
+          p = sorted(pathlib.Path(sys.argv[1]).glob("*.wasm"))[0]
+          b = bytearray(p.read_bytes()); b[100] ^= 0xFF; p.write_bytes(bytes(b))
+          print(f"corrupted byte 100 of {p.name}")
+          PY
+          if python3 "$CM" verify "$RUNNER_TEMP/p3-meta/opt-manifest.json" "$RUNNER_TEMP/corrupt-copy"; then
+            echo "::error::corrupted opt copy was accepted - FAIL OPEN"; exit 1
+          else
+            echo "negative control corrupt-byte: REJECTED as required (exit $?)"
+          fi
+          # Negative control 2: tampered manifest digest must REJECT.
+          cp "$RUNNER_TEMP/p3-meta/opt-manifest.json" "$RUNNER_TEMP/tampered-manifest.json"
+          python3 - "$RUNNER_TEMP/tampered-manifest.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]; d = json.load(open(p))
+          k = sorted(d["files"])[0]
+          d["files"][k]["sha256"] = "0" * 64
+          json.dump(d, open(p, "w"), indent=1, sort_keys=True)
+          print(f"tampered digest for {k}")
+          PY
+          if python3 "$CM" verify "$RUNNER_TEMP/tampered-manifest.json" "$RUNNER_TEMP/p3-opt-save"; then
+            echo "::error::tampered manifest was accepted - FAIL OPEN"; exit 1
+          else
+            echo "negative control tampered-manifest: REJECTED as required"
+          fi
+          # Negative control 3: missing file must REJECT.
+          mkdir -p "$RUNNER_TEMP/missing-copy"
+          cp "$RUNNER_TEMP/p3-opt-save/index.html" "$RUNNER_TEMP/missing-copy/" 2>/dev/null || true
+          if python3 "$CM" verify "$RUNNER_TEMP/p3-meta/opt-manifest.json" "$RUNNER_TEMP/missing-copy"; then
+            echo "::error::incomplete tree was accepted - FAIL OPEN"; exit 1
+          else
+            echo "negative control missing-file: REJECTED as required"
+          fi
+          ls "$RUNNER_TEMP/p3-staging-save" "$RUNNER_TEMP/p3-opt-save"
+      - name: Assemble production-equivalent site from staging+opt caches and package
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/web
+          cp -R "$RUNNER_TEMP/p3-staging-save/." dist/web/
+          cp "$RUNNER_TEMP/p3-opt-save/index.html" dist/web/index.html
+          cp "$RUNNER_TEMP/p3-opt-save"/*.wasm dist/web/
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/package.json" --log "$RUNNER_TEMP/evidence/package.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/j2.zip"
+          ls -la "$RUNNER_TEMP/j2.zip"
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/verify.json" --log "$RUNNER_TEMP/evidence/verify.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3" --enforce-limit' verify "$RUNNER_TEMP/j2.zip" "$RUNNER_TEMP/bench-p3/p1/verify_package.py" "$RUNNER_TEMP/evidence/package-verify.json"
+      - name: Prepare browser harness
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/pip" install --quiet --disable-pip-version-check playwright==1.66.0 pillow
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -z "$CHROME" ] && [ -x /opt/google/chrome/chrome ]; then CHROME=/opt/google/chrome/chrome; fi
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/browser_preflight.py" --chrome "$CHROME" --out "$RUNNER_TEMP/evidence/browser-preflight.json"
+      - name: Packaged Chrome subpath smoke (warm production-equivalent)
+        timeout-minutes: 8
+        run: python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/smoke.json" --log "$RUNNER_TEMP/evidence/smoke.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/j2.zip" vectorcraft .craft-fonts
+      - name: Browser editing/rendering regression (warm, expect 12.0pt)
+        timeout-minutes: 12
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/journey.json" --log "$RUNNER_TEMP/evidence/journey.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/browser_regression.py" --zip "$RUNNER_TEMP/j2.zip" --out "$RUNNER_TEMP/evidence/browser-j2" --chrome "$CHROME" --expect-text-size 12.0
+      - name: Upload compact J2 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p3-j2
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
+
+  j3-warm-changed:
+    name: J3 warm deps + changed product
+    needs: j1-cold-populate
+    if: needs.j1-cold-populate.outputs.deps_saved == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Copy P3 harness and pin product source
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-p3" "$RUNNER_TEMP/evidence"
+          cp -R bench-p3/. "$RUNNER_TEMP/bench-p3/"
+          git checkout --detach "$PINNED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$PINNED_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Check out craft-fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: .craft-fonts
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@9014d705df242a74dcef8b0bc48eba5cb603a427
+      - name: Normalize mtimes, then apply changed-product patch
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/bench-p3/set_mtimes.py" "$PWD" | tee "$RUNNER_TEMP/evidence/mtimes.txt"
+          python3 "$RUNNER_TEMP/bench-p3/p1/apply_sensitivity_patch.py" crates/doc/src/text/char_style.rs --out "$RUNNER_TEMP/evidence/sensitivity-patch.json"
+          git diff --stat | tee "$RUNNER_TEMP/evidence/changed-files.txt"
+          test "$(git diff --name-only | wc -l)" = "1"
+      - name: Restore deps cache (timed by step duration)
+        id: restore-deps
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            target/wasm32-unknown-unknown/release
+            ~/.cargo/registry
+            ${{ runner.temp }}/p3-meta
+          key: ${{ needs.j1-cold-populate.outputs.deps_key }}-run${{ github.run_id }}
+      - name: Disable only wasm-opt (arm-B staging for changed product)
+        run: python3 "$RUNNER_TEMP/bench-p3/p1/patch_no_wasm_opt.py" apps/vectorcraft-web/index.html --out "$RUNNER_TEMP/evidence/noopt-patch.json"
+      - name: Changed-product release build with warm deps (timed)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          echo "deps_cache_hit=${{ steps.restore-deps.outputs.cache-hit }}" | tee "$RUNNER_TEMP/evidence/restore-outcomes.txt"
+          test "${{ steps.restore-deps.outputs.cache-hit }}" = "true"
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/build.json" --log "$RUNNER_TEMP/evidence/build.log" --cwd "$PWD/apps/vectorcraft-web" -- trunk build --release --log trunk=debug --color never
+          python3 "$RUNNER_TEMP/bench-p3/p1/probe_trunk_log.py" "$RUNNER_TEMP/evidence/build.log" --out "$RUNNER_TEMP/evidence/trunk-stages.json"
+          cat "$RUNNER_TEMP/evidence/trunk-stages.json"
+      - name: Prove staging/opt invalidation for changed input digests
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/evidence/keys-j3.json" "${{ github.workspace }}" <<'PY'
+          import hashlib, json, pathlib, re, subprocess, sys, tomllib
+          ws = pathlib.Path(sys.argv[2])
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for c in iter(lambda: f.read(1 << 20), b""): h.update(c)
+              return h.hexdigest()
+          site = ws / "dist/web"
+          mains = sorted(site.glob("vectorcraft-web-*_bg.wasm"))
+          lock = tomllib.load(open(ws / "Cargo.lock", "rb"))
+          bindgen = next(p["version"] for p in lock["package"] if p["name"] == "wasm-bindgen")
+          trunk_ver = re.search(r"trunk ([0-9.]+)", subprocess.check_output(["trunk", "--version"], text=True)).group(1)
+          out = {"preopt_main_sha": sha(mains[0]),
+                 "preopt_worker_sha": sha(site / "vectorcraft-plugin-worker_bg.wasm"),
+                 "bindgen_version": bindgen, "trunk_version": trunk_ver,
+                 "index_patched_sha": sha(ws / "apps/vectorcraft-web/index.html"),
+                 "trunk_toml_sha": sha(ws / "apps/vectorcraft-web/Trunk.toml")}
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+          print(json.dumps(out, indent=1, sort_keys=True))
+          PY
+          CM="$RUNNER_TEMP/bench-p3/cache_manifest.py"
+          K="$RUNNER_TEMP/evidence/keys-j3.json"
+          g() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$K" "$1"; }
+          NEW_STAGING_KEY=$(python3 "$CM" key staging \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "bindgen_version=$(g bindgen_version)" --key-input "trunk_version=$(g trunk_version)" \
+            --key-input "index_sha=$(g index_patched_sha)" --key-input "trunk_toml_sha=$(g trunk_toml_sha)")
+          NEW_OPT_KEY=$(python3 "$CM" key opt \
+            --key-input "preopt_main_sha=$(g preopt_main_sha)" --key-input "preopt_worker_sha=$(g preopt_worker_sha)" \
+            --key-input "binaryen_version=version_133" --key-input "wasm_opt_args=-Oz" \
+            --key-input "wasm_opt_sha=8f25e9fd5db0fc5f210003aaa432922feb2e52d309e430def2f929e34da9466b")
+          {
+            echo "new_preopt_main=$(g preopt_main_sha)"
+            echo "j1_preopt_main=${{ needs.j1-cold-populate.outputs.preopt_main_sha }}"
+            echo "new_staging_key=$NEW_STAGING_KEY"
+            echo "j1_staging_key=${{ needs.j1-cold-populate.outputs.staging_key }}"
+            echo "new_opt_key=$NEW_OPT_KEY"
+            echo "j1_opt_key=${{ needs.j1-cold-populate.outputs.opt_key }}"
+          } > "$RUNNER_TEMP/evidence/invalidation.txt"
+          cat "$RUNNER_TEMP/evidence/invalidation.txt"
+          test "$(g preopt_main_sha)" != "${{ needs.j1-cold-populate.outputs.preopt_main_sha }}"
+          test "$NEW_STAGING_KEY" != "${{ needs.j1-cold-populate.outputs.staging_key }}"
+          test "$NEW_OPT_KEY" != "${{ needs.j1-cold-populate.outputs.opt_key }}"
+          echo "NEW_STAGING_KEY=$NEW_STAGING_KEY" >> "$GITHUB_ENV"
+          echo "NEW_OPT_KEY=$NEW_OPT_KEY" >> "$GITHUB_ENV"
+      - name: Attempt staging restore with changed-input key (must miss)
+        id: restore-staging-new
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/p3-staging-probe
+          key: ${{ env.NEW_STAGING_KEY }}-run${{ github.run_id }}
+      - name: Attempt opt restore with changed-input key (must miss)
+        id: restore-opt-new
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/p3-opt-probe
+          key: ${{ env.NEW_OPT_KEY }}-run${{ github.run_id }}
+      - name: Record invalidation outcomes (fail if either hit)
+        run: |
+          set -euo pipefail
+          {
+            echo "staging_newkey_hit=${{ steps.restore-staging-new.outputs.cache-hit }}"
+            echo "opt_newkey_hit=${{ steps.restore-opt-new.outputs.cache-hit }}"
+          } | tee -a "$RUNNER_TEMP/evidence/invalidation.txt"
+          test "${{ steps.restore-staging-new.outputs.cache-hit }}" != "true"
+          test "${{ steps.restore-opt-new.outputs.cache-hit }}" != "true"
+          python3 "$RUNNER_TEMP/bench-p3/cache_manifest.py" hashes target/wasm32-unknown-unknown/release/.fingerprint > "$RUNNER_TEMP/evidence/fingerprints-j3.json" || true
+      - name: Package, verify, smoke and browser regression (changed, expect 13.0pt)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/package.json" --log "$RUNNER_TEMP/evidence/package.log" -- packaging/web/package.sh --skip-build
+          cp dist/release/vectorcraft-web-*.zip "$RUNNER_TEMP/j3.zip"
+          ls -la "$RUNNER_TEMP/j3.zip"
+          python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/verify.json" --log "$RUNNER_TEMP/evidence/verify.log" -- bash -ec 'python3 scripts/ci-verify-web-fonts.py "$1" .craft-fonts crates/text/web-fonts.txt && python3 "$2" "$1" --out "$3"' verify "$RUNNER_TEMP/j3.zip" "$RUNNER_TEMP/bench-p3/p1/verify_package.py" "$RUNNER_TEMP/evidence/package-verify.json"
+      - name: Prepare browser harness
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/pip" install --quiet --disable-pip-version-check playwright==1.66.0 pillow
+          CHROME=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [ -z "$CHROME" ] && [ -x /opt/google/chrome/chrome ]; then CHROME=/opt/google/chrome/chrome; fi
+          echo "CHROME=$CHROME" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/browser_preflight.py" --chrome "$CHROME" --out "$RUNNER_TEMP/evidence/browser-preflight.json"
+      - name: Packaged Chrome subpath smoke (changed)
+        timeout-minutes: 8
+        run: python3 "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/smoke.json" --log "$RUNNER_TEMP/evidence/smoke.log" -- python3 scripts/ci-smoke-web-package.py "$RUNNER_TEMP/j3.zip" vectorcraft .craft-fonts
+      - name: Browser editing/rendering regression (changed, expect 13.0pt)
+        timeout-minutes: 12
+        run: |
+          "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/timed.py" --out "$RUNNER_TEMP/evidence/journey.json" --log "$RUNNER_TEMP/evidence/journey.log" -- "$RUNNER_TEMP/browser-venv/bin/python" "$RUNNER_TEMP/bench-p3/p1/browser_regression.py" --zip "$RUNNER_TEMP/j3.zip" --out "$RUNNER_TEMP/evidence/browser-j3" --chrome "$CHROME" --expect-text-size 13.0
+      - name: Upload compact J3 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: create-060-p3-j3
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 3
+
+
+
+
