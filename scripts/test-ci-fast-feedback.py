@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import runpy
+from contextlib import suppress
 import signal
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from unittest import mock
 helpers = runpy.run_path(str(Path(__file__).with_name('ci-fast-feedback.py')))
 plan = helpers['plan']
 run_bounded = helpers['run_bounded']
+run_bounded_timed = helpers['run_bounded_timed']
 run_rust = helpers['run_rust']
 discover_packages = helpers['discover_packages']
 DiscoveryError = helpers['DiscoveryError']
@@ -332,6 +334,54 @@ unknown = { workspace = true }
             with self.assertRaises(DiscoveryError):
                 discover_packages(root)
 
+    def test_local_path_patch_targeting_workspace_member_defers(self):
+        # F05 reproduction: a root [patch.crates-io] local path patch for
+        # an existing workspace member rewires resolution outside the
+        # declared member graph; discovery must defer (never silently
+        # derive an incomplete graph and select a bounded target).
+        cases = {
+            'crates-io path patch to member': (
+                '[patch.crates-io]\nsmall = { path = "crates/small" }\n'),
+            'custom registry path patch to member': (
+                '[patch."https://example.invalid/my-registry"]\n'
+                'small = { path = "crates/small" }\n'),
+            'malformed local path patch': (
+                '[patch.crates-io]\nsmall = { path = 123 }\n'),
+        }
+        for name, patch_text in cases.items():
+            with self.subTest(name=name), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = synthetic_workspace(Path(tmp))
+                write(root / 'Cargo.toml',
+                      (root / 'Cargo.toml').read_text() + patch_text)
+                with self.assertRaises(DiscoveryError, msg=name):
+                    discover_packages(root)
+                result = plan({(b'M', b'crates/small/src/lib.rs')},
+                              'native', root=root)
+                self.assertEqual(result.package, '', name)
+                self.assertIn('discovery failed', result.reason, name)
+                self.assertIn('patch', result.reason, name)
+
+    def test_git_and_registry_patches_are_preserved(self):
+        # F05 control: supported git/registry patches under the actual
+        # root [patch.<registry>] tables must not defer discovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = synthetic_workspace(Path(tmp))
+            write(root / 'Cargo.toml',
+                  (root / 'Cargo.toml').read_text() + '''\
+[patch.crates-io]
+extgit = { git = "https://example.invalid/ext.git", rev = "abc123" }
+extreg = { version = "1.2.3" }
+extstr = "0.4.5"
+[patch."https://example.invalid/my-registry"]
+extother = { git = "https://example.invalid/other.git" }
+''')
+            disc = discover_packages(root)
+            self.assertEqual(disc['by_dir'][b'crates/small'], 'small')
+            result = plan({(b'M', b'crates/small/src/lib.rs')},
+                          'native', root=root)
+            self.assertEqual(result.package, 'small')
+
 
 class StaticWebConfiguration(unittest.TestCase):
     def test_static_checks_run_when_discovery_fails_type_malformed(self):
@@ -516,6 +566,9 @@ class BoundedExecution(unittest.TestCase):
         self.assertNotIn('EXECUTED — PASS', summary)
 
     def test_mixed_passed_and_ignored_counts_only_passed(self):
+        # F04: ignored tests are enumerated but never executed. Running 4
+        # with 2 passed + 2 ignored is 2 passed of 2 executed (4
+        # enumerated), never "2 passed of 4 executed".
         script = ('#!/bin/sh\n'
                   'echo "running 4 tests"\n'
                   'echo "test result: ok. 2 passed; 0 failed; 2 ignored; '
@@ -523,8 +576,56 @@ class BoundedExecution(unittest.TestCase):
         code, summary = self.run_fake(script)
         self.assertEqual(code, 0)
         self.assertIn('EXECUTED — PASS', summary)
-        self.assertIn('2 passed of 4 executed', summary)
+        self.assertIn('2 passed of 2 executed', summary)
+        self.assertNotIn('2 passed of 4 executed', summary)
         self.assertIn('2 ignored', summary)
+        self.assertIn('4 enumerated', summary)
+
+    def test_measured_counts_in_enumerated_not_executed(self):
+        # F04: measured (benchmark) entries are enumerated by the running
+        # count but are not executed pass/fail tests.
+        script = ('#!/bin/sh\n'
+                  'echo "running 3 tests"\n'
+                  'echo "test result: ok. 1 passed; 0 failed; 1 ignored; '
+                  '1 measured; 0 filtered out; finished in 0.00s"\n')
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('EXECUTED — PASS', summary)
+        self.assertIn('1 passed of 1 executed', summary)
+        self.assertNotIn('1 passed of 3 executed', summary)
+        self.assertIn('3 enumerated', summary)
+
+    def test_completed_capture_confirms_eof(self):
+        result = run_bounded_timed(
+            [sys.executable, '-c', 'print("running 1 test")'], 5,
+            capture=True)
+        self.assertEqual(result['status'], 0)
+        self.assertIn(b'running 1 test', result['output'])
+        self.assertTrue(result.get('capture_complete'),
+                        'a finished pump reaching EOF confirms the capture')
+
+    def test_unfinished_pump_capture_is_deferred_never_a_pass(self):
+        # F04: the leader exits 0 with a passing result in the retained
+        # prefix, but an escaped grandchild still holds the stdout pipe,
+        # so the pump never reaches EOF. Capture without confirmed EOF
+        # is incomplete evidence, never an executed pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            gc_file = str(Path(tmp) / 'holder.pid')
+            script = ('#!/bin/sh\n'
+                      'echo "running 1 test"\n'
+                      'echo "test result: ok. 1 passed; 0 failed; 0 ignored; '
+                      '0 measured; 0 filtered out; finished in 0.00s"\n'
+                      'sleep 20 &\n'
+                      'echo $! > "$GC_FILE"\n')
+            code, summary = self.run_fake(
+                script, seconds=10, extra_env={'GC_FILE': gc_file})
+            self.assertEqual(code, 0)
+            self.assertIn('DEFERRED', summary)
+            self.assertNotIn('EXECUTED — PASS', summary)
+            self.assertIn('EOF', summary)
+            pid = int(Path(gc_file).read_text())
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
     def test_malformed_contradictory_or_incomplete_results_are_deferred(self):
         cases = {
