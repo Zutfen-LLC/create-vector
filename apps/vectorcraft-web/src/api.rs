@@ -206,3 +206,5 @@ pub fn install() -> Result<(), JsValue> {
     )?;
     Ok(())
 }
+
+// CREATE-060-P2-S0 hosted witness: comment-only localized web-app change (disposable).
