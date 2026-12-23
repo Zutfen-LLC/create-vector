@@ -216,21 +216,58 @@ def discover_packages(root):
             raise DiscoveryError(
                 f'malformed path in workspace dependency {dep_name}: '
                 f'{spec["path"]!r}')
-    patch_raw = ws.get('patch')
-    if patch_raw is not None:
+    def _check_patch_entry(patch_name, spec):
+        if isinstance(spec, str):
+            return  # registry version string: supported external patch
+        if not isinstance(spec, dict):
+            raise DiscoveryError(
+                f'malformed [patch] entry {patch_name}: {spec!r}')
+        if 'path' in spec:
+            if not isinstance(spec['path'], str) or not spec['path']:
+                raise DiscoveryError(
+                    f'malformed local [patch] path for {patch_name}: '
+                    f'{spec["path"]!r}')
+            # A local patch rewires resolution outside the declared
+            # member graph: unsupported here, so discovery defers
+            # instead of deriving a silently incomplete graph.
+            raise DiscoveryError(
+                f'unsupported local [patch] path dependency: {patch_name}')
+        if 'git' in spec or 'version' in spec:
+            return  # supported git/registry patch: no local graph edge
+        raise DiscoveryError(
+            f'unsupported [patch] entry {patch_name}: {spec!r}')
+
+    def _check_patch_table(patch_raw, origin):
+        if patch_raw is None:
+            return
         if not isinstance(patch_raw, dict):
-            raise DiscoveryError(f'malformed [patch] table: {patch_raw!r}')
-        for patch_name, table in patch_raw.items():
+            raise DiscoveryError(
+                f'malformed [patch] table in {origin}: {patch_raw!r}')
+        spec_keys = ('path', 'git', 'version', 'rev', 'branch', 'tag',
+                     'registry', 'package', 'features')
+        for source_name, table in patch_raw.items():
             if not isinstance(table, dict):
                 raise DiscoveryError(
-                    f'malformed [patch] entry {patch_name}: {table!r}')
-            if 'path' in table:
-                # A local patch rewires resolution outside the declared
-                # member graph: unsupported here, so discovery defers
-                # instead of deriving a silently incomplete graph.
-                raise DiscoveryError(
-                    f'unsupported local [patch] path dependency: '
-                    f'{patch_name}')
+                    f'malformed [patch] table {source_name} in {origin}: '
+                    f'{table!r}')
+            # The actual Cargo shape nests dependency entries under a
+            # source-registry table: [patch.<source>] <name> = <spec>.
+            # Traverse those nested entries. A table that is itself a
+            # dependency spec (the flat shape the previous code assumed
+            # under [workspace.patch]) is checked as one entry instead
+            # of mistaking its keys for dependency names; inspection
+            # fails closed either way.
+            if any(key in table for key in spec_keys):
+                _check_patch_entry(source_name, table)
+                continue
+            for patch_name, spec in table.items():
+                _check_patch_entry(patch_name, spec)
+
+    # Inspect the actual root manifest [patch] table (top level, nested
+    # by source registry) as well as the previously-read
+    # [workspace.patch] location, so neither spelling escapes inspection.
+    _check_patch_table(workspace.get('patch'), 'root manifest [patch]')
+    _check_patch_table(ws.get('patch'), '[workspace.patch]')
 
     def resolve(directory, dep_name, spec):
         """Workspace package a path/workspace dependency resolves to, or None.
@@ -563,7 +600,10 @@ def run_bounded_timed(command, seconds, capture=False):
 
     Returns {'status': exit code or None on timeout, 'elapsed': seconds,
     'output': captured bytes when capture=True, 'capture_truncated': bool
-    recording whether the retention cap dropped overflow}. On timeout the whole
+    recording whether the retention cap dropped overflow,
+    'capture_complete': bool recording whether a capture=True pump
+    reached confirmed EOF (an unfinished pump thread, or a pump that
+    died before EOF, leaves the capture incomplete)}. On timeout the whole
     process group gets SIGTERM, a 10s grace, then SIGKILL; the group is
     always reaped before returning, so no grandchild survives a timeout.
     """
@@ -571,12 +611,14 @@ def run_bounded_timed(command, seconds, capture=False):
     captured = []
     captured_bytes = [0]
     capture_truncated = [False]
+    capture_eof = [False]
     capture_limit = CAPTURE_LIMIT_BYTES
 
     def pump(stream):
         while True:
             chunk = stream.read1(65536) if hasattr(stream, 'read1') else stream.read(65536)
             if not chunk:
+                capture_eof[0] = True
                 return
             remaining = capture_limit - captured_bytes[0]
             if remaining <= 0:
@@ -623,9 +665,14 @@ def run_bounded_timed(command, seconds, capture=False):
     # If the pump is still blocked (a writer escaped the process group
     # and holds the pipe), leave the daemon thread and fd behind rather
     # than blocking forever on close; the group itself is reaped above.
+    # Such a capture never reached confirmed EOF, so capture_complete
+    # stays False and callers must treat the output as incomplete.
+    pump_finished = thread is not None and not thread.is_alive()
     return {'status': status, 'elapsed': time.monotonic() - start,
             'output': b''.join(captured) if capture else b'',
-            'capture_truncated': capture_truncated[0] if capture else False}
+            'capture_truncated': capture_truncated[0] if capture else False,
+            'capture_complete': bool(
+                capture and pump_finished and capture_eof[0])}
 
 
 def run_bounded(command, seconds):
@@ -643,24 +690,28 @@ LIBTEST_ANSI_RE = re.compile(rb'\x1b\[[0-9;]*m')
 def confirmed_libtest_accounting(output):
     """Validated completed-libtest accounting over captured cargo output.
 
-    Returns (passed, executed, ignored, filtered, detail). `detail` is
-    None only when the capture proves at least one completed result:
-    every anchored `running N tests` line is closed by exactly one full
-    `test result:` line whose passed+failed+ignored+measured equals N,
-    with no FAILED/failed-count contradiction. Anything missing,
-    malformed, contradictory or incomplete yields a detail string and
-    the caller reports the coverage as unproven (DEFERRED) — prose that
-    merely mentions a running count, ignored/filtered tests, and
-    unexecuted tests never count as confirmed passes.
+    Returns (passed, executed, ignored, filtered, enumerated, detail).
+    Enumerated is the validated `running N tests` total; executed is
+    passed+failed only -- ignored and measured entries are enumerated
+    but never executed, and filtered-out tests are separate again.
+    `detail` is None only when the capture proves at least one completed
+    result: every anchored `running N tests` line is closed by exactly
+    one full `test result:` line whose
+    passed+failed+ignored+measured equals N, with no FAILED/failed-count
+    contradiction. Anything missing, malformed, contradictory or
+    incomplete yields a detail string and the caller reports the coverage
+    as unproven (DEFERRED) -- prose that merely mentions a running count,
+    ignored/filtered tests, and unexecuted tests never count as confirmed
+    passes.
     """
-    passed = executed = ignored = filtered = 0
+    passed = executed = ignored = filtered = enumerated = 0
     pending = None
     seen_result = False
     for line in LIBTEST_ANSI_RE.sub(b'', output).splitlines():
         running = LIBTEST_RUNNING_RE.match(line)
         if running:
             if pending is not None:
-                return (passed, executed, ignored, filtered,
+                return (passed, executed, ignored, filtered, enumerated,
                         f'running line without a completed result before '
                         f'the next running line (incomplete accounting)')
             pending = int(running.group(1))
@@ -668,37 +719,38 @@ def confirmed_libtest_accounting(output):
         result = LIBTEST_RESULT_RE.match(line)
         if result:
             if pending is None:
-                return (passed, executed, ignored, filtered,
+                return (passed, executed, ignored, filtered, enumerated,
                         'completed result without a preceding running line')
             verdict = result.group(1)
             counts = [int(result.group(i)) for i in (2, 3, 4, 5)]
             result_filtered = int(result.group(6))
             if pending != sum(counts):
-                return (passed, executed, ignored, filtered,
+                return (passed, executed, ignored, filtered, enumerated,
                         f'contradictory accounting: running {pending} but '
                         f'result counts sum to {sum(counts)}')
             if verdict == b'FAILED' or counts[1]:
-                return (passed, executed, ignored, filtered,
+                return (passed, executed, ignored, filtered, enumerated,
                         'FAILED result contradicts the successful exit')
             passed += counts[0]
-            executed += sum(counts)
+            executed += counts[0] + counts[1]
             ignored += counts[2]
             filtered += result_filtered
+            enumerated += pending
             pending = None
             seen_result = True
             continue
         if line.startswith(b'test result:') or \
                 re.match(rb'^running\b', line):
-            return (passed, executed, ignored, filtered,
+            return (passed, executed, ignored, filtered, enumerated,
                     f'malformed libtest line: {line[:80]!r}')
     if pending is not None:
-        return (passed, executed, ignored, filtered,
+        return (passed, executed, ignored, filtered, enumerated,
                 'running line without a completed result '
                 '(incomplete/truncated accounting)')
     if not seen_result:
-        return (passed, executed, ignored, filtered,
+        return (passed, executed, ignored, filtered, enumerated,
                 'no completed libtest result in the capture')
-    return (passed, executed, ignored, filtered, None)
+    return (passed, executed, ignored, filtered, enumerated, None)
 
 
 def run_rust(seconds=RUST_BUDGET_SECONDS):
@@ -751,7 +803,20 @@ def run_rust(seconds=RUST_BUDGET_SECONDS):
             print(line)
             append_summary([line])
             return 0
-        passed, executed, ignored, filtered, detail = \
+        if not result.get('capture_complete'):
+            # No confirmed EOF (unfinished pump thread): the retained
+            # prefix may be missing its tail, so accounting over it is
+            # incomplete evidence even when a passing result is visible.
+            line = check_line(DEFERRED, package, category, elapsed,
+                              'cargo test --lib exited 0 but the capture '
+                              'has no confirmed EOF (incomplete pump '
+                              'capture); test accounting over incomplete '
+                              'evidence is unproven coverage and is '
+                              'deferred to ready CI')
+            print(line)
+            append_summary([line])
+            return 0
+        passed, executed, ignored, filtered, enumerated, detail = \
             confirmed_libtest_accounting(output)
         if detail is not None:
             line = check_line(DEFERRED, package, category, elapsed,
@@ -766,7 +831,8 @@ def run_rust(seconds=RUST_BUDGET_SECONDS):
                               f'cargo test --lib exited 0 but ran {executed} '
                               f'tests with 0 passed confirmed '
                               f'({ignored} ignored, {filtered} filtered '
-                              'out); zero-pass execution is not coverage '
+                              f'out, {enumerated} enumerated); zero-pass '
+                              'execution is not coverage '
                               'and is deferred to ready CI')
             print(line)
             append_summary([line])
@@ -775,8 +841,8 @@ def run_rust(seconds=RUST_BUDGET_SECONDS):
                           f'{passed} passed of {executed} executed '
                           f'lib test(s) ran within the {seconds}s budget '
                           f'({setup_note}); {ignored} ignored and '
-                          f'{filtered} filtered out are excluded from the '
-                          'confirmed count')
+                          f'{filtered} filtered out are not executed, '
+                          f'{enumerated} enumerated in total')
     print(line)
     append_summary([line])
     return 0
