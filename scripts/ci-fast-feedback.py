@@ -29,9 +29,18 @@ import tomllib
 scope = runpy.run_path(str(Path(__file__).with_name('ci-change-scope.py')))
 
 RUST_BUDGET_SECONDS = 150
+# Retained child-output cap for the bounded runner. Overflow is flagged
+# (never silently dropped): accounting over a truncated capture is
+# unproven coverage.
+CAPTURE_LIMIT_BYTES = 64 * 1024 * 1024
 # Maximum workspace-internal packages (including the target itself, plus
 # the target's own dev-dependency closure) that a bounded draft-lane
 # command may compile. Above this the change is DEFERRED up front.
+# Closure size is a budget heuristic only: it bounds how much the draft
+# lane spends, never asserts that the discovered graph is complete.
+# Completeness comes from manifest discovery failing closed (see
+# discover_packages); an incomplete graph defers, it does not shrink
+# the closure into eligibility.
 MAX_BOUNDED_CLOSURE = 6
 NATIVE_CATEGORY = 'cargo test --lib'
 WASM_CATEGORY = 'cargo check --target wasm32-unknown-unknown'
@@ -62,15 +71,28 @@ def repo_root():
 
 def _dependency_specs(data, sections):
     for section in sections:
-        table = data.get(section)
-        if isinstance(table, dict):
+        if section in data:
+            table = data[section]
+            if not isinstance(table, dict):
+                raise DiscoveryError(
+                    f'malformed [{section}] table: {table!r}')
             yield from table.items()
-    for target in (data.get('target') or {}).values():
-        if isinstance(target, dict):
+    target = data.get('target')
+    if target is not None:
+        if not isinstance(target, dict):
+            raise DiscoveryError(f'malformed [target] table: {target!r}')
+        for cfg, table in target.items():
+            if not isinstance(table, dict):
+                raise DiscoveryError(
+                    f'malformed target table {cfg!r}: {table!r}')
             for section in sections:
-                table = target.get(section)
-                if isinstance(table, dict):
-                    yield from table.items()
+                if section in table:
+                    deps = table[section]
+                    if not isinstance(deps, dict):
+                        raise DiscoveryError(
+                            f'malformed [{section}] table for {cfg!r}: '
+                            f'{deps!r}')
+                    yield from deps.items()
 
 
 def discover_packages(root):
@@ -81,7 +103,7 @@ def discover_packages(root):
     not resolve to a workspace member: discovery then fails closed and the
     caller defers every bounded target instead of guessing.
     """
-    root = Path(root)
+    root = Path(os.path.normpath(Path(root)))
     try:
         with (root / 'Cargo.toml').open('rb') as fh:
             workspace = tomllib.load(fh)
@@ -93,23 +115,66 @@ def discover_packages(root):
     members = ws.get('members')
     if not isinstance(members, list) or not members:
         raise DiscoveryError('workspace manifest declares no members')
-    excluded = set(ws.get('exclude') or [])
+    excluded_raw = ws.get('exclude')
+    if excluded_raw is None:
+        excluded = set()
+    elif isinstance(excluded_raw, list) and all(
+            isinstance(item, str) for item in excluded_raw):
+        excluded = set(excluded_raw)
+    else:
+        raise DiscoveryError(
+            f'malformed workspace exclude: {excluded_raw!r}')
+    logical_root = Path(os.path.normpath(root))
+    resolved_root = root.resolve()
     member_dirs = []
+    seen_member_dirs = set()
     for pattern in members:
-        if not isinstance(pattern, str):
+        if not isinstance(pattern, str) or not pattern:
             raise DiscoveryError(f'malformed member pattern: {pattern!r}')
+        if Path(pattern).is_absolute():
+            raise DiscoveryError(
+                f'absolute member pattern escapes the workspace: {pattern!r}')
+        candidates = []
         if pattern.endswith('/*'):
             base = root / pattern[:-2]
+            base_logical = Path(os.path.normpath(base))
+            try:
+                base_logical.relative_to(logical_root)
+            except ValueError:
+                raise DiscoveryError(
+                    f'member pattern escapes the workspace: {pattern!r}') from None
             if not base.is_dir():
                 raise DiscoveryError(f'member directory missing: {pattern[:-2]}')
             for child in sorted(base.iterdir()):
                 rel = child.relative_to(root).as_posix()
                 if child.is_dir() and rel not in excluded:
-                    member_dirs.append(child)
+                    candidates.append(Path(os.path.normpath(child)))
         else:
             child = root / pattern
-            if child.as_posix() and pattern not in excluded:
-                member_dirs.append(child)
+            child_logical = Path(os.path.normpath(child))
+            try:
+                rel_logical = child_logical.relative_to(logical_root)
+            except ValueError:
+                raise DiscoveryError(
+                    f'member pattern escapes the workspace: {pattern!r}') from None
+            if rel_logical.as_posix() not in excluded:
+                candidates.append(child_logical)
+        for directory in candidates:
+            # A member directory is an identity: it must stay inside the
+            # workspace root (following symlinks) and appear exactly once,
+            # however the member patterns spell it.
+            try:
+                directory.resolve().relative_to(resolved_root)
+            except ValueError:
+                raise DiscoveryError(
+                    f'member directory escapes the workspace root: '
+                    f'{directory}') from None
+            rel = directory.relative_to(root).as_posix()
+            if rel in seen_member_dirs:
+                raise DiscoveryError(
+                    f'ambiguous duplicate member directory: {rel}')
+            seen_member_dirs.add(rel)
+            member_dirs.append(directory)
     by_dir = {}
     by_package = {}
     manifests = {}
@@ -134,30 +199,118 @@ def discover_packages(root):
         by_dir[rel.encode()] = name
         by_package[name] = rel.encode()
         manifests[name] = (directory, data)
-    ws_deps = ws.get('dependencies') or {}
+    ws_deps_raw = ws.get('dependencies')
+    if ws_deps_raw is None:
+        ws_deps = {}
+    elif isinstance(ws_deps_raw, dict):
+        ws_deps = ws_deps_raw
+    else:
+        raise DiscoveryError(
+            f'malformed [workspace.dependencies]: {ws_deps_raw!r}')
+    for dep_name, spec in ws_deps.items():
+        if not isinstance(spec, (str, dict)):
+            raise DiscoveryError(
+                f'malformed workspace dependency {dep_name}: {spec!r}')
+        if isinstance(spec, dict) and 'path' in spec and (
+                not isinstance(spec['path'], str) or not spec['path']):
+            raise DiscoveryError(
+                f'malformed path in workspace dependency {dep_name}: '
+                f'{spec["path"]!r}')
+    patch_raw = ws.get('patch')
+    if patch_raw is not None:
+        if not isinstance(patch_raw, dict):
+            raise DiscoveryError(f'malformed [patch] table: {patch_raw!r}')
+        for patch_name, table in patch_raw.items():
+            if not isinstance(table, dict):
+                raise DiscoveryError(
+                    f'malformed [patch] entry {patch_name}: {table!r}')
+            if 'path' in table:
+                # A local patch rewires resolution outside the declared
+                # member graph: unsupported here, so discovery defers
+                # instead of deriving a silently incomplete graph.
+                raise DiscoveryError(
+                    f'unsupported local [patch] path dependency: '
+                    f'{patch_name}')
 
     def resolve(directory, dep_name, spec):
-        """Workspace package a path/workspace dependency resolves to, or None."""
+        """Workspace package a path/workspace dependency resolves to, or None.
+
+        None means a genuinely external (registry/git) dependency. A
+        malformed or unresolved *local* declaration raises DiscoveryError:
+        discovery fails closed rather than dropping the edge and deriving
+        an under-counted closure.
+        """
+        origin = directory.relative_to(root).as_posix()
+        if isinstance(spec, str):
+            return None  # registry version string: external
         if not isinstance(spec, dict):
-            return None
+            raise DiscoveryError(
+                f'malformed dependency specification for {dep_name} '
+                f'in {origin}: {spec!r}')
+        rename = spec.get('package')
+        if rename is not None and not isinstance(rename, str):
+            raise DiscoveryError(
+                f'malformed package rename for {dep_name} in {origin}: '
+                f'{rename!r}')
         target_path = None
-        if spec.get('workspace') is True:
-            inherited = ws_deps.get(dep_name)
-            if isinstance(inherited, dict) and 'path' in inherited:
+        if 'workspace' in spec:
+            if spec['workspace'] is not True:
+                raise DiscoveryError(
+                    f'malformed workspace flag for {dep_name} in {origin}: '
+                    f'{spec["workspace"]!r}')
+            for conflict in ('path', 'git', 'version'):
+                if conflict in spec:
+                    raise DiscoveryError(
+                        f'ambiguous workspace-inherited dependency '
+                        f'{dep_name} in {origin} also specifies {conflict}')
+            inherited_name = rename or dep_name
+            if inherited_name not in ws_deps:
+                raise DiscoveryError(
+                    f'inherited workspace dependency {inherited_name} '
+                    f'from {origin} has no [workspace.dependencies] '
+                    f'declaration (unresolved local edge)')
+            inherited = ws_deps[inherited_name]
+            if isinstance(inherited, str):
+                return None  # registry version: external
+            if not isinstance(inherited, dict):
+                raise DiscoveryError(
+                    f'malformed workspace dependency {inherited_name}: '
+                    f'{inherited!r}')
+            if 'workspace' in inherited:
+                raise DiscoveryError(
+                    f'workspace dependency {inherited_name} itself '
+                    f'inherits from the workspace (unsupported)')
+            if 'path' in inherited:
                 target_path = root / inherited['path']
-        elif 'path' in spec and isinstance(spec['path'], str):
+            elif 'git' in inherited or 'version' in inherited:
+                return None  # external git/registry dependency
+            else:
+                raise DiscoveryError(
+                    f'unsupported workspace dependency specification for '
+                    f'{inherited_name}: {inherited!r}')
+        elif 'path' in spec:
+            if not isinstance(spec['path'], str) or not spec['path']:
+                raise DiscoveryError(
+                    f'malformed path for {dep_name} in {origin}: '
+                    f'{spec["path"]!r}')
             target_path = directory / spec['path']
-        if target_path is None:
+        else:
             return None  # external git/registry dependency: confers no edge
         resolved = Path(os.path.normpath(target_path))
         try:
-            rel = resolved.relative_to(root).as_posix()
+            resolved.resolve().relative_to(resolved_root)
+        except ValueError:
+            raise DiscoveryError(
+                f'path dependency from {origin} escapes the workspace '
+                f'root (incomplete derivation): {dep_name}') from None
+        try:
+            rel = resolved.relative_to(logical_root).as_posix()
         except ValueError:
             rel = None
         package = by_dir.get(rel.encode()) if rel else None
         if package is None:
             raise DiscoveryError(
-                f'path dependency from {directory.relative_to(root)} escapes '
+                f'path dependency from {origin} escapes '
                 f'workspace members (incomplete derivation): {dep_name}')
         return package
 
@@ -243,6 +396,26 @@ def _lib_test_count(root, rel_dir):
     return count
 
 
+def _tree_trunk_apps(root):
+    """Trunk apps present in the tree, independent of manifest discovery.
+
+    Conservative static-check fallback: apps/<app>/index.html presence is
+    all the static web checks need. Returns {} when the tree cannot be
+    enumerated, so callers fail quiet on relevance and loud on content.
+    """
+    try:
+        apps_dir = root / 'apps'
+        if not apps_dir.is_dir():
+            return {}
+        return {
+            child.relative_to(root).as_posix().encode(): child.name
+            for child in sorted(apps_dir.iterdir())
+            if child.is_dir() and (child / 'index.html').is_file()}
+    except (DiscoveryError, OSError, ValueError, TypeError, AttributeError,
+            KeyError):
+        return {}
+
+
 def plan(changes, classification, root=None):
     changes = set(changes)
     paths = {path for _, path in changes}
@@ -258,6 +431,19 @@ def plan(changes, classification, root=None):
     browsers = {package for prefix, package in web_apps.items()
                 if any(p.startswith(prefix + b'/') for p in paths)}
     web_files = bool(browsers) or any(p.startswith(b'packaging/web/') for p in paths)
+    if discovered is None and not web_files:
+        # Static web relevance must not depend on successful Cargo graph
+        # discovery: a malformed workspace (e.g. `exclude = 123`) defers
+        # bounded Rust execution, but known web inputs still get the
+        # static checks. Tree presence (a Trunk app's index.html) and the
+        # web classification over apps/ are the conservative fallback;
+        # web_configuration re-derives the same fallback for its checks.
+        trunk_prefixes = _tree_trunk_apps(root)
+        web_files = (
+            any(p.startswith(prefix + b'/')
+                for prefix in trunk_prefixes for p in paths)
+            or (classification == 'web'
+                and any(p.startswith(b'apps/') for p in paths)))
     package = ''
     wasm = False
     category = ''
@@ -349,10 +535,7 @@ def web_configuration(root=None, discovered=None):
             # Static checks do not need the package graph: fall back to the
             # Trunk apps present in the tree so bash -n and entry checks
             # still run (and are honestly reported) when discovery failed.
-            discovered = {'trunk_apps': {
-                child.relative_to(root).as_posix().encode(): child.name
-                for child in sorted((root / 'apps').iterdir())
-                if child.is_dir() and (child / 'index.html').is_file()}}
+            discovered = {'trunk_apps': _tree_trunk_apps(root)}
     for prefix in sorted(discovered.get('trunk_apps') or {}):
         app = root / os.fsdecode(prefix)
         with (app / 'Trunk.toml').open('rb') as config:
@@ -379,20 +562,30 @@ def run_bounded_timed(command, seconds, capture=False):
     """Run `command` in its own session under a deadline.
 
     Returns {'status': exit code or None on timeout, 'elapsed': seconds,
-    'output': captured bytes when capture=True}. On timeout the whole
+    'output': captured bytes when capture=True, 'capture_truncated': bool
+    recording whether the retention cap dropped overflow}. On timeout the whole
     process group gets SIGTERM, a 10s grace, then SIGKILL; the group is
     always reaped before returning, so no grandchild survives a timeout.
     """
     start = time.monotonic()
     captured = []
     captured_bytes = [0]
+    capture_truncated = [False]
+    capture_limit = CAPTURE_LIMIT_BYTES
 
     def pump(stream):
         while True:
             chunk = stream.read1(65536) if hasattr(stream, 'read1') else stream.read(65536)
             if not chunk:
                 return
-            if captured_bytes[0] < 64 * 1024 * 1024:
+            remaining = capture_limit - captured_bytes[0]
+            if remaining <= 0:
+                capture_truncated[0] = True
+            elif len(chunk) > remaining:
+                captured.append(chunk[:remaining])
+                captured_bytes[0] += remaining
+                capture_truncated[0] = True
+            else:
                 captured.append(chunk)
                 captured_bytes[0] += len(chunk)
             with suppress(BrokenPipeError, OSError):
@@ -431,11 +624,81 @@ def run_bounded_timed(command, seconds, capture=False):
     # and holds the pipe), leave the daemon thread and fd behind rather
     # than blocking forever on close; the group itself is reaped above.
     return {'status': status, 'elapsed': time.monotonic() - start,
-            'output': b''.join(captured) if capture else b''}
+            'output': b''.join(captured) if capture else b'',
+            'capture_truncated': capture_truncated[0] if capture else False}
 
 
 def run_bounded(command, seconds):
     return run_bounded_timed(command, seconds)['status']
+
+
+LIBTEST_RUNNING_RE = re.compile(rb'^running (\d+) tests?\s*$')
+LIBTEST_RESULT_RE = re.compile(
+    rb'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; '
+    rb'(\d+) ignored; (\d+) measured; (\d+) filtered out; '
+    rb'finished in [0-9.]+s\s*$')
+LIBTEST_ANSI_RE = re.compile(rb'\x1b\[[0-9;]*m')
+
+
+def confirmed_libtest_accounting(output):
+    """Validated completed-libtest accounting over captured cargo output.
+
+    Returns (passed, executed, ignored, filtered, detail). `detail` is
+    None only when the capture proves at least one completed result:
+    every anchored `running N tests` line is closed by exactly one full
+    `test result:` line whose passed+failed+ignored+measured equals N,
+    with no FAILED/failed-count contradiction. Anything missing,
+    malformed, contradictory or incomplete yields a detail string and
+    the caller reports the coverage as unproven (DEFERRED) — prose that
+    merely mentions a running count, ignored/filtered tests, and
+    unexecuted tests never count as confirmed passes.
+    """
+    passed = executed = ignored = filtered = 0
+    pending = None
+    seen_result = False
+    for line in LIBTEST_ANSI_RE.sub(b'', output).splitlines():
+        running = LIBTEST_RUNNING_RE.match(line)
+        if running:
+            if pending is not None:
+                return (passed, executed, ignored, filtered,
+                        f'running line without a completed result before '
+                        f'the next running line (incomplete accounting)')
+            pending = int(running.group(1))
+            continue
+        result = LIBTEST_RESULT_RE.match(line)
+        if result:
+            if pending is None:
+                return (passed, executed, ignored, filtered,
+                        'completed result without a preceding running line')
+            verdict = result.group(1)
+            counts = [int(result.group(i)) for i in (2, 3, 4, 5)]
+            result_filtered = int(result.group(6))
+            if pending != sum(counts):
+                return (passed, executed, ignored, filtered,
+                        f'contradictory accounting: running {pending} but '
+                        f'result counts sum to {sum(counts)}')
+            if verdict == b'FAILED' or counts[1]:
+                return (passed, executed, ignored, filtered,
+                        'FAILED result contradicts the successful exit')
+            passed += counts[0]
+            executed += sum(counts)
+            ignored += counts[2]
+            filtered += result_filtered
+            pending = None
+            seen_result = True
+            continue
+        if line.startswith(b'test result:') or \
+                re.match(rb'^running\b', line):
+            return (passed, executed, ignored, filtered,
+                    f'malformed libtest line: {line[:80]!r}')
+    if pending is not None:
+        return (passed, executed, ignored, filtered,
+                'running line without a completed result '
+                '(incomplete/truncated accounting)')
+    if not seen_result:
+        return (passed, executed, ignored, filtered,
+                'no completed libtest result in the capture')
+    return (passed, executed, ignored, filtered, None)
 
 
 def run_rust(seconds=RUST_BUDGET_SECONDS):
@@ -478,18 +741,42 @@ def run_rust(seconds=RUST_BUDGET_SECONDS):
                           f'wasm32 check completed within the {seconds}s budget '
                           f'({setup_note}); no tests were executed by a check')
     else:
-        tests = sum(int(n) for n in re.findall(rb'running (\d+) tests?', output))
-        if tests == 0:
+        if result.get('capture_truncated'):
             line = check_line(DEFERRED, package, category, elapsed,
-                              'cargo test --lib exited 0 but ran 0 tests; '
-                              'zero-test execution is not coverage and is '
-                              'deferred to ready CI')
+                              'cargo test --lib exited 0 but the captured '
+                              f'output exceeded the {CAPTURE_LIMIT_BYTES}-byte '
+                              'retention cap; test accounting over an '
+                              'incomplete capture is unproven coverage and '
+                              'is deferred to ready CI')
+            print(line)
+            append_summary([line])
+            return 0
+        passed, executed, ignored, filtered, detail = \
+            confirmed_libtest_accounting(output)
+        if detail is not None:
+            line = check_line(DEFERRED, package, category, elapsed,
+                              f'cargo test --lib exited 0 but completed '
+                              f'libtest accounting is unproven ({detail}); '
+                              'coverage is deferred to ready CI')
+            print(line)
+            append_summary([line])
+            return 0
+        if passed == 0:
+            line = check_line(DEFERRED, package, category, elapsed,
+                              f'cargo test --lib exited 0 but ran {executed} '
+                              f'tests with 0 passed confirmed '
+                              f'({ignored} ignored, {filtered} filtered '
+                              'out); zero-pass execution is not coverage '
+                              'and is deferred to ready CI')
             print(line)
             append_summary([line])
             return 0
         line = check_line(EXECUTED_PASS, package, category, elapsed,
-                          f'{tests} lib test(s) ran within the {seconds}s budget '
-                          f'({setup_note})')
+                          f'{passed} passed of {executed} executed '
+                          f'lib test(s) ran within the {seconds}s budget '
+                          f'({setup_note}); {ignored} ignored and '
+                          f'{filtered} filtered out are excluded from the '
+                          'confirmed count')
     print(line)
     append_summary([line])
     return 0
