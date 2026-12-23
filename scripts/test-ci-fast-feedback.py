@@ -269,6 +269,27 @@ outside = { path = "../../../outside" }
                 discover_packages(root)
 
 
+class StaticWebConfiguration(unittest.TestCase):
+    def test_static_checks_run_when_discovery_fails_type_malformed(self):
+        web_configuration = helpers['web_configuration']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = synthetic_workspace(Path(tmp))
+            write(root / 'packaging' / 'web' / 'package.sh', '#!/bin/bash\ntrue\n')
+            write(root / 'packaging' / 'env.sh', '#!/bin/bash\ntrue\n')
+            # Discovery fails on a type-malformed workspace (exclude=123),
+            # but the static Trunk/entry checks must still run and report.
+            manifest = (root / 'Cargo.toml').read_text().replace(
+                'members = ["crates/*", "apps/*"]',
+                'members = ["crates/*", "apps/*"]\nexclude = 123')
+            write(root / 'Cargo.toml', manifest)
+            with self.assertRaises((TypeError, DiscoveryError)):
+                discover_packages(root)
+            self.assertIsNone(web_configuration(root=root))
+            write(root / 'apps' / 'webby' / 'Trunk.toml', '[build]\npublic_url = "/"\n')
+            with self.assertRaises(AssertionError):
+                web_configuration(root=root)
+
+
 class BoundedExecution(unittest.TestCase):
     def run_fake(self, cargo_script, wasm=False, seconds=150, extra_env=None):
         tmp = tempfile.TemporaryDirectory()

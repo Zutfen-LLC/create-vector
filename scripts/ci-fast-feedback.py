@@ -345,7 +345,7 @@ def web_configuration(root=None, discovered=None):
     if discovered is None:
         try:
             discovered = discover_packages(root)
-        except DiscoveryError:
+        except (DiscoveryError, OSError, ValueError, TypeError, AttributeError, KeyError):
             # Static checks do not need the package graph: fall back to the
             # Trunk apps present in the tree so bash -n and entry checks
             # still run (and are honestly reported) when discovery failed.
