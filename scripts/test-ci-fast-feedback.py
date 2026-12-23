@@ -145,6 +145,8 @@ class RealTreePlan(unittest.TestCase):
             result = plan(changes, 'native')
             self.assertEqual(result.package, '', changes)
             self.assertTrue(result.reason, changes)
+        integration_only = plan({(b'M', b'crates/color/tests/it.rs')}, 'native')
+        self.assertIn('integration-test-only', integration_only.reason)
 
     def test_web_targets_derived_from_manifests(self):
         web = b'apps/vectorcraft-web/src/api.rs'
@@ -199,6 +201,7 @@ class Discovery(unittest.TestCase):
             self.assertEqual(big.closure, 3)  # big -> mid (direct) -> small (workspace)
             webby = plan({(b'M', b'apps/webby/src/main.rs')}, 'web', root=root)
             self.assertEqual(webby.package, 'webby')  # closure 4 incl. itself
+            self.assertEqual(webby.closure, 4)  # webby -> big -> mid -> small
 
     def test_newly_added_crate_is_discovered(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -238,6 +241,16 @@ class Discovery(unittest.TestCase):
             (root / 'crates' / 'mid' / 'Cargo.toml').unlink()
             with self.assertRaises(DiscoveryError):
                 discover_packages(root)
+
+    def test_type_malformed_manifest_defers_at_plan_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = synthetic_workspace(Path(tmp))
+            write(root / 'crates' / 'mid' / 'Cargo.toml', 'package = "oops"\n')
+            with self.assertRaises(DiscoveryError):
+                discover_packages(root)
+            result = plan({(b'M', b'crates/small/src/lib.rs')}, 'native', root=root)
+            self.assertEqual(result.package, '')
+            self.assertIn('discovery failed', result.reason)
 
     def test_path_dependency_escaping_members_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,6 +311,34 @@ class BoundedExecution(unittest.TestCase):
             else:
                 self.fail(f'grandchild {pid} survived the bounded timeout')
 
+    def test_timeout_kills_sigterm_ignoring_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gc_file = str(Path(tmp) / 'stubborn.pid')
+            gc_script = write(Path(tmp) / 'grandchild.py', (
+                'import os, signal, time\n'
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                "open(os.environ['GC_FILE'], 'w').write(str(os.getpid()))\n"
+                'time.sleep(30)\n'))
+            script = '#!/bin/sh\npython3 "$GC_SCRIPT" &\nwait\n'
+            start = time.time()
+            code, summary = self.run_fake(
+                script, seconds=1,
+                extra_env={'GC_FILE': gc_file, 'GC_SCRIPT': str(gc_script)})
+            elapsed = time.time() - start
+            self.assertEqual(code, 0)
+            self.assertIn('TIMEOUT-DEFERRED', summary)
+            self.assertLess(elapsed, 15)
+            pid = int(Path(gc_file).read_text())
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f'SIGTERM-ignoring grandchild {pid} survived the timeout sweep')
+
     def test_successful_native_run_reports_executed_pass_with_count(self):
         script = '#!/bin/sh\necho "running 3 tests"\necho "test result: ok. 3 passed"\n'
         code, summary = self.run_fake(script)
@@ -357,6 +398,12 @@ class WorkflowParity(unittest.TestCase):
         source = (REPO / 'scripts/ci-fast-feedback.py').read_text()
         self.assertNotIn('web-first aggregate', source)
         self.assertNotIn('ci-web-first-aggregate', source)
+        # Reverse isolation: the ready-path scripts must not consume this
+        # draft-only planner either.
+        for name in ('ci-web-first-aggregate.py', 'ci-change-scope.py',
+                     'ci-generate-pr-workflow.py'):
+            self.assertNotIn('ci-fast-feedback',
+                             (REPO / 'scripts' / name).read_text(), name)
 
 
 if __name__ == '__main__':

@@ -44,8 +44,9 @@ TIMEOUT_DEFERRED = 'TIMEOUT-DEFERRED'
 
 # lint/web_files/package/wasm keep the positional GITHUB_OUTPUT contract
 # the workflow consumes; category/target/reason/closure describe the
-# bounded-Rust disposition for honest per-check reporting.
-Plan = namedtuple('Plan', 'lint web_files package wasm category target reason closure')
+# bounded-Rust disposition for honest per-check reporting; discovered is
+# the manifest graph (or None when discovery failed) for the static checks.
+Plan = namedtuple('Plan', 'lint web_files package wasm category target reason closure discovered')
 
 
 class DiscoveryError(ValueError):
@@ -86,7 +87,9 @@ def discover_packages(root):
             workspace = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise DiscoveryError(f'workspace manifest unreadable: {exc}') from exc
-    ws = workspace.get('workspace') or {}
+    ws = workspace.get('workspace')
+    if not isinstance(ws, dict):
+        raise DiscoveryError('workspace manifest has no [workspace] table')
     members = ws.get('members')
     if not isinstance(members, list) or not members:
         raise DiscoveryError('workspace manifest declares no members')
@@ -119,7 +122,10 @@ def discover_packages(root):
                 data = tomllib.load(fh)
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise DiscoveryError(f'malformed manifest {manifest_path}: {exc}') from exc
-        name = (data.get('package') or {}).get('name')
+        package_table = data.get('package')
+        if not isinstance(package_table, dict):
+            raise DiscoveryError(f'manifest without a [package] table: {manifest_path}')
+        name = package_table.get('name')
         if not isinstance(name, str) or not name:
             raise DiscoveryError(f'manifest without package.name: {manifest_path}')
         if name in by_package:
@@ -245,10 +251,10 @@ def plan(changes, classification, root=None):
     try:
         discovered = discover_packages(root)
         discovery_error = ''
-    except (DiscoveryError, OSError, ValueError) as exc:
-        discovered = {'by_dir': {}, 'web_apps': {}, 'trunk_apps': {}}
+    except (DiscoveryError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        discovered = None
         discovery_error = f'package discovery failed: {exc}'
-    web_apps = discovered['web_apps']
+    web_apps = discovered['web_apps'] if discovered else {}
     browsers = {package for prefix, package in web_apps.items()
                 if any(p.startswith(prefix + b'/') for p in paths)}
     web_files = bool(browsers) or any(p.startswith(b'packaging/web/') for p in paths)
@@ -321,7 +327,7 @@ def plan(changes, classification, root=None):
         category = WASM_CATEGORY
         reason = (discovery_error or
                   'no discovered web-app package for these inputs; wasm32 check deferred')
-    return Plan(ci, web_files, package, wasm, category, target, reason, closure)
+    return Plan(ci, web_files, package, wasm, category, target, reason, closure, discovered)
 
 
 class SubpathHTML(HTMLParser):
@@ -337,8 +343,17 @@ def web_configuration(root=None, discovered=None):
     subprocess.run(['bash', '-n', str(root / 'packaging/web/package.sh')], check=True, timeout=15)
     subprocess.run(['bash', '-n', str(root / 'packaging/env.sh')], check=True, timeout=15)
     if discovered is None:
-        discovered = discover_packages(root)
-    for prefix in sorted(discovered['trunk_apps']):
+        try:
+            discovered = discover_packages(root)
+        except DiscoveryError:
+            # Static checks do not need the package graph: fall back to the
+            # Trunk apps present in the tree so bash -n and entry checks
+            # still run (and are honestly reported) when discovery failed.
+            discovered = {'trunk_apps': {
+                child.relative_to(root).as_posix().encode(): child.name
+                for child in sorted((root / 'apps').iterdir())
+                if child.is_dir() and (child / 'index.html').is_file()}}
+    for prefix in sorted(discovered.get('trunk_apps') or {}):
         app = root / os.fsdecode(prefix)
         with (app / 'Trunk.toml').open('rb') as config:
             assert tomllib.load(config)['build']['public_url'] == './', app
@@ -383,27 +398,38 @@ def run_bounded_timed(command, seconds, capture=False):
             with suppress(BrokenPipeError, OSError):
                 os.write(1, chunk)
 
-    with subprocess.Popen(command, start_new_session=True,
-                          stdout=subprocess.PIPE if capture else None,
-                          stderr=subprocess.STDOUT if capture else None) as child:
-        thread = None
-        if capture and child.stdout is not None:
-            thread = threading.Thread(target=pump, args=(child.stdout,), daemon=True)
-            thread.start()
+    child = subprocess.Popen(command, start_new_session=True,
+                             stdout=subprocess.PIPE if capture else None,
+                             stderr=subprocess.STDOUT if capture else None)
+    thread = None
+    if capture and child.stdout is not None:
+        thread = threading.Thread(target=pump, args=(child.stdout,), daemon=True)
+        thread.start()
+    try:
+        status = child.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGTERM)
         try:
-            status = child.wait(timeout=seconds)
+            child.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGTERM)
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-            status = None
-        if thread is not None:
-            thread.join(timeout=10)
+            pass
+        # Always sweep the group with SIGKILL after the grace period:
+        # a grandchild that ignores SIGTERM must not survive merely
+        # because its leader honoured it.
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
+        status = None
+    if thread is not None:
+        thread.join(timeout=10)
+    if thread is None or not thread.is_alive():
+        with suppress(Exception):
+            if child.stdout is not None:
+                child.stdout.close()
+    # If the pump is still blocked (a writer escaped the process group
+    # and holds the pipe), leave the daemon thread and fd behind rather
+    # than blocking forever on close; the group itself is reaped above.
     return {'status': status, 'elapsed': time.monotonic() - start,
             'output': b''.join(captured) if capture else b''}
 
@@ -488,7 +514,7 @@ def main():
     if result.web_files:
         start = time.monotonic()
         try:
-            web_configuration()
+            web_configuration(discovered=result.discovered)
         except Exception as exc:
             line = check_line(EXECUTED_FAIL, 'static-web-configuration', STATIC_CATEGORY,
                               time.monotonic() - start, f'{type(exc).__name__}: {exc}')
