@@ -1,43 +1,327 @@
 #!/usr/bin/env python3
-"""Choose small informational checks; never produce merge-qualification evidence."""
+"""Choose small informational checks; never produce merge-qualification evidence.
+
+Package discovery is derived from the workspace Cargo manifests in the
+checked-out integration tree (member globs -> ``package.name``), never from
+a hand-kept map. Discovery and bounded-execution eligibility are separate:
+a localized single-owner change is executed in the draft lane only when
+its workspace-internal dependency closure is small and the bounded command
+would exercise real lib tests (native) or a real binary target (wasm32).
+Shared-engine graphs are deferred up front instead of spending the budget
+compiling them. Every check is reported as EXECUTED -- PASS, EXECUTED --
+FAIL, DEFERRED or TIMEOUT-DEFERRED with its target, command category,
+elapsed time and reason; a timeout or a zero-test run is never a pass.
+"""
+from collections import namedtuple
 from contextlib import suppress
 import os
 from html.parser import HTMLParser
 from pathlib import Path
+import re
 import runpy
 import signal
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 
 scope = runpy.run_path(str(Path(__file__).with_name('ci-change-scope.py')))
-NATIVE = {
-    b'geom': 'photocraft-geom',
-    b'apischema': 'vectorcraft-apischema',
-}
-WEB = {
-    b'apps/photocraft-web/': 'photocraft-web',
-    b'apps/photocraft-web-boot/': 'photocraft-web-boot',
-    b'apps/vectorcraft-web/': 'vectorcraft-web',
-    b'apps/vectorcraft-plugin-worker/': 'vectorcraft-plugin-worker',
-}
+
+RUST_BUDGET_SECONDS = 150
+# Maximum workspace-internal packages (including the target itself, plus
+# the target's own dev-dependency closure) that a bounded draft-lane
+# command may compile. Above this the change is DEFERRED up front.
+MAX_BOUNDED_CLOSURE = 6
+NATIVE_CATEGORY = 'cargo test --lib'
+WASM_CATEGORY = 'cargo check --target wasm32-unknown-unknown'
+STATIC_CATEGORY = 'static web configuration'
+
+EXECUTED_PASS = 'EXECUTED — PASS'
+EXECUTED_FAIL = 'EXECUTED — FAIL'
+DEFERRED = 'DEFERRED'
+TIMEOUT_DEFERRED = 'TIMEOUT-DEFERRED'
+
+# lint/web_files/package/wasm keep the positional GITHUB_OUTPUT contract
+# the workflow consumes; category/target/reason/closure describe the
+# bounded-Rust disposition for honest per-check reporting.
+Plan = namedtuple('Plan', 'lint web_files package wasm category target reason closure')
 
 
-def plan(changes, classification):
+class DiscoveryError(ValueError):
+    """Manifest discovery is missing, malformed, duplicate or ambiguous."""
+
+
+def repo_root():
+    try:
+        return Path(__file__).resolve().parents[1]
+    except (NameError, IndexError):
+        return Path.cwd()
+
+
+def _dependency_specs(data, sections):
+    for section in sections:
+        table = data.get(section)
+        if isinstance(table, dict):
+            yield from table.items()
+    for target in (data.get('target') or {}).values():
+        if isinstance(target, dict):
+            for section in sections:
+                table = target.get(section)
+                if isinstance(table, dict):
+                    yield from table.items()
+
+
+def discover_packages(root):
+    """Derive package identities and the workspace dependency graph.
+
+    Raises DiscoveryError on a missing/malformed manifest, a missing
+    package name, duplicate package names, or a path dependency that does
+    not resolve to a workspace member: discovery then fails closed and the
+    caller defers every bounded target instead of guessing.
+    """
+    root = Path(root)
+    try:
+        with (root / 'Cargo.toml').open('rb') as fh:
+            workspace = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise DiscoveryError(f'workspace manifest unreadable: {exc}') from exc
+    ws = workspace.get('workspace') or {}
+    members = ws.get('members')
+    if not isinstance(members, list) or not members:
+        raise DiscoveryError('workspace manifest declares no members')
+    excluded = set(ws.get('exclude') or [])
+    member_dirs = []
+    for pattern in members:
+        if not isinstance(pattern, str):
+            raise DiscoveryError(f'malformed member pattern: {pattern!r}')
+        if pattern.endswith('/*'):
+            base = root / pattern[:-2]
+            if not base.is_dir():
+                raise DiscoveryError(f'member directory missing: {pattern[:-2]}')
+            for child in sorted(base.iterdir()):
+                rel = child.relative_to(root).as_posix()
+                if child.is_dir() and rel not in excluded:
+                    member_dirs.append(child)
+        else:
+            child = root / pattern
+            if child.as_posix() and pattern not in excluded:
+                member_dirs.append(child)
+    by_dir = {}
+    by_package = {}
+    manifests = {}
+    for directory in member_dirs:
+        manifest_path = directory / 'Cargo.toml'
+        if not manifest_path.is_file():
+            raise DiscoveryError(f'member has no manifest: {directory.relative_to(root)}')
+        try:
+            with manifest_path.open('rb') as fh:
+                data = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise DiscoveryError(f'malformed manifest {manifest_path}: {exc}') from exc
+        name = (data.get('package') or {}).get('name')
+        if not isinstance(name, str) or not name:
+            raise DiscoveryError(f'manifest without package.name: {manifest_path}')
+        if name in by_package:
+            raise DiscoveryError(f'duplicate package name: {name}')
+        rel = directory.relative_to(root).as_posix()
+        by_dir[rel.encode()] = name
+        by_package[name] = rel.encode()
+        manifests[name] = (directory, data)
+    ws_deps = ws.get('dependencies') or {}
+
+    def resolve(directory, dep_name, spec):
+        """Workspace package a path/workspace dependency resolves to, or None."""
+        if not isinstance(spec, dict):
+            return None
+        target_path = None
+        if spec.get('workspace') is True:
+            inherited = ws_deps.get(dep_name)
+            if isinstance(inherited, dict) and 'path' in inherited:
+                target_path = root / inherited['path']
+        elif 'path' in spec and isinstance(spec['path'], str):
+            target_path = directory / spec['path']
+        if target_path is None:
+            return None  # external git/registry dependency: confers no edge
+        resolved = Path(os.path.normpath(target_path))
+        try:
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            rel = None
+        package = by_dir.get(rel.encode()) if rel else None
+        if package is None:
+            raise DiscoveryError(
+                f'path dependency from {directory.relative_to(root)} escapes '
+                f'workspace members (incomplete derivation): {dep_name}')
+        return package
+
+    edges = {}
+    dev_edges = {}
+    has_lib = {}
+    has_bin = {}
+    for name, (directory, data) in manifests.items():
+        normal = set()
+        for dep_name, spec in _dependency_specs(data, ('dependencies', 'build-dependencies')):
+            package = resolve(directory, dep_name, spec)
+            if package is not None:
+                normal.add(package)
+        edges[name] = normal
+        dev = set()
+        for dep_name, spec in _dependency_specs(data, ('dev-dependencies',)):
+            package = resolve(directory, dep_name, spec)
+            if package is not None:
+                dev.add(package)
+        dev_edges[name] = dev
+        has_lib[name] = 'lib' in data or (directory / 'src' / 'lib.rs').is_file()
+        has_bin[name] = 'bin' in data or (directory / 'src' / 'main.rs').is_file()
+    trunk_apps = {}
+    web_apps = {}
+    for rel, name in by_dir.items():
+        if not rel.startswith(b'apps/'):
+            continue
+        directory = root / os.fsdecode(rel)
+        if (directory / 'index.html').is_file():
+            trunk_apps[rel] = name
+            web_apps[rel] = name
+            continue
+        data = manifests[name][1]
+        # A web-facing worker app: a positive wasm32-only dependency table
+        # (a negated `cfg(not(target_arch = "wasm32"))` is a desktop app).
+        for key, table in (data.get('target') or {}).items():
+            if key.replace(' ', '') == 'cfg(target_arch="wasm32")' and \
+                    isinstance(table, dict) and table.get('dependencies'):
+                web_apps[rel] = name
+                break
+    return {
+        'root': root,
+        'by_dir': by_dir,
+        'by_package': by_package,
+        'edges': edges,
+        'dev_edges': dev_edges,
+        'has_lib': has_lib,
+        'has_bin': has_bin,
+        'trunk_apps': trunk_apps,
+        'web_apps': web_apps,
+    }
+
+
+def closure_size(discovered, package, include_dev=True):
+    """Workspace packages compiled for `package`: its normal/build closure
+    plus, for the root package only and only when include_dev (a test
+    command builds the root crate's dev-dependencies; a check does not),
+    its direct dev-dependency closure."""
+    seen = set()
+    stack = [package]
+    if include_dev:
+        stack.extend(discovered['dev_edges'].get(package, ()))
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(discovered['edges'].get(current, ()))
+    return len(seen)
+
+
+def _lib_test_count(root, rel_dir):
+    src = root / os.fsdecode(rel_dir) / 'src'
+    if not src.is_dir():
+        return 0
+    count = 0
+    for path in src.rglob('*.rs'):
+        try:
+            text = path.read_bytes()
+        except OSError:
+            continue
+        count += len(re.findall(rb'#\[\s*(?:tokio::test|test)\b', text))
+    return count
+
+
+def plan(changes, classification, root=None):
+    changes = set(changes)
     paths = {path for _, path in changes}
     ci = not paths or any(p.startswith((b'.github/', b'scripts/')) for p in paths)
-    browsers = {package for prefix, package in WEB.items() if any(p.startswith(prefix) for p in paths)}
+    root = Path(root) if root is not None else repo_root()
+    try:
+        discovered = discover_packages(root)
+        discovery_error = ''
+    except (DiscoveryError, OSError, ValueError) as exc:
+        discovered = {'by_dir': {}, 'web_apps': {}, 'trunk_apps': {}}
+        discovery_error = f'package discovery failed: {exc}'
+    web_apps = discovered['web_apps']
+    browsers = {package for prefix, package in web_apps.items()
+                if any(p.startswith(prefix + b'/') for p in paths)}
     web_files = bool(browsers) or any(p.startswith(b'packaging/web/') for p in paths)
-    native = ''
+    package = ''
+    wasm = False
+    category = ''
+    target = ''
+    reason = ''
+    closure = 0
+    statuses = {status for status, _ in changes}
     if classification == 'native':
-        native = NATIVE.get(next(iter(paths)).split(b'/')[1], '')
-    # Do not claim a narrow Rust target for mixed, shared, deleted, or new inputs.
-    web = ''
-    if len(browsers) == 1 and all(status == b'M' and path.endswith(b'.rs') and
-                                any(path.startswith(prefix + b'src/') for prefix in WEB)
-                                for status, path in changes):
-        web = browsers.pop()
-    return ci, web_files, native or web, bool(web)
+        category = NATIVE_CATEGORY
+        owners = {b'/'.join(p.split(b'/')[:2]) for p in paths}
+        shape_ok = bool(changes) and statuses == {b'M'} and len(owners) == 1 and all(
+            re.fullmatch(rb'crates/[a-z0-9-]+/(?:src|tests)/[a-zA-Z0-9_./-]+\.rs', p)
+            for p in paths)
+        if discovery_error:
+            reason = discovery_error
+        elif not shape_ok:
+            reason = ('not a single-crate localized native src/tests change; '
+                      'bounded target deferred')
+        else:
+            owner = owners.pop()
+            target = discovered['by_dir'].get(owner, '')
+            if not target:
+                reason = f'no workspace package manifest owns {os.fsdecode(owner)}'
+            else:
+                closure = closure_size(discovered, target)
+                if closure > MAX_BOUNDED_CLOSURE:
+                    reason = (f'workspace dependency closure {closure} exceeds the '
+                              f'bounded limit {MAX_BOUNDED_CLOSURE} (shared-engine '
+                              'graph); not compiled in the draft lane')
+                elif not discovered['has_lib'].get(target):
+                    reason = 'no library target; cargo test --lib would prove nothing'
+                elif not any(p.startswith(owner + b'/src/') for p in paths):
+                    reason = ('integration-test-only change; cargo test --lib would '
+                              'not exercise it')
+                elif _lib_test_count(root, owner) == 0:
+                    reason = ('no lib tests (#[test] under src/); a zero-test '
+                              'cargo test --lib run is not coverage')
+                else:
+                    package = target
+    elif browsers:
+        category = WASM_CATEGORY
+        if discovery_error:
+            reason = discovery_error
+        elif len(browsers) != 1:
+            reason = 'mixed web-app changes; wasm32 check deferred'
+        else:
+            app_dir = next(prefix for prefix, name in web_apps.items()
+                           if name in browsers)
+            target = browsers.pop()
+            shape_ok = statuses == {b'M'} and all(
+                p.endswith(b'.rs') and p.startswith(app_dir + b'/src/')
+                for p in paths)
+            if not shape_ok:
+                reason = 'not a single localized web-app src change; wasm32 check deferred'
+            else:
+                closure = closure_size(discovered, target, include_dev=False)
+                if closure > MAX_BOUNDED_CLOSURE:
+                    reason = (f'wasm32 check deferred: workspace dependency closure '
+                              f'{closure} exceeds the bounded limit '
+                              f'{MAX_BOUNDED_CLOSURE} (shared-engine graph)')
+                elif not discovered['has_bin'].get(target):
+                    reason = 'no binary target for a wasm32 check'
+                else:
+                    package = target
+                    wasm = True
+    elif classification == 'web':
+        category = WASM_CATEGORY
+        reason = (discovery_error or
+                  'no discovered web-app package for these inputs; wasm32 check deferred')
+    return Plan(ci, web_files, package, wasm, category, target, reason, closure)
 
 
 class SubpathHTML(HTMLParser):
@@ -48,55 +332,141 @@ class SubpathHTML(HTMLParser):
                 assert not value.strip().startswith(('/', '\\')), f'non-relative {key}={value!r}'
 
 
-def web_configuration():
-    subprocess.run(['bash', '-n', 'packaging/web/package.sh'], check=True, timeout=15)
-    subprocess.run(['bash', '-n', 'packaging/env.sh'], check=True, timeout=15)
-    for prefix in WEB:
-        app = Path(os.fsdecode(prefix))
-        entry = app / 'index.html'
-        if not entry.is_file():
-            continue  # The worker is not a standalone Trunk app.
+def web_configuration(root=None, discovered=None):
+    root = Path(root) if root is not None else repo_root()
+    subprocess.run(['bash', '-n', str(root / 'packaging/web/package.sh')], check=True, timeout=15)
+    subprocess.run(['bash', '-n', str(root / 'packaging/env.sh')], check=True, timeout=15)
+    if discovered is None:
+        discovered = discover_packages(root)
+    for prefix in sorted(discovered['trunk_apps']):
+        app = root / os.fsdecode(prefix)
         with (app / 'Trunk.toml').open('rb') as config:
             assert tomllib.load(config)['build']['public_url'] == './', app
-        SubpathHTML().feed(entry.read_text())
+        SubpathHTML().feed((app / 'index.html').read_text())
         print(f'Checked shell syntax and relative browser entry configuration: {app}')
 
 
-def run_bounded(command, seconds):
-    with subprocess.Popen(command, start_new_session=True) as child:
+def check_line(status, target, category, elapsed, reason):
+    return (f'{status} — target={target} category={category} '
+            f'elapsed={elapsed:.1f}s reason={reason}')
+
+
+def append_summary(lines):
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if not path:
+        return
+    with open(path, 'a') as out:
+        for line in lines:
+            print(line, file=out)
+
+
+def run_bounded_timed(command, seconds, capture=False):
+    """Run `command` in its own session under a deadline.
+
+    Returns {'status': exit code or None on timeout, 'elapsed': seconds,
+    'output': captured bytes when capture=True}. On timeout the whole
+    process group gets SIGTERM, a 10s grace, then SIGKILL; the group is
+    always reaped before returning, so no grandchild survives a timeout.
+    """
+    start = time.monotonic()
+    captured = []
+    captured_bytes = [0]
+
+    def pump(stream):
+        while True:
+            chunk = stream.read1(65536) if hasattr(stream, 'read1') else stream.read(65536)
+            if not chunk:
+                return
+            if captured_bytes[0] < 64 * 1024 * 1024:
+                captured.append(chunk)
+                captured_bytes[0] += len(chunk)
+            with suppress(BrokenPipeError, OSError):
+                os.write(1, chunk)
+
+    with subprocess.Popen(command, start_new_session=True,
+                          stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.STDOUT if capture else None) as child:
+        thread = None
+        if capture and child.stdout is not None:
+            thread = threading.Thread(target=pump, args=(child.stdout,), daemon=True)
+            thread.start()
         try:
-            return child.wait(timeout=seconds)
+            status = child.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
             with suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass
-            finally:
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
-    return None
+            status = None
+        if thread is not None:
+            thread.join(timeout=10)
+    return {'status': status, 'elapsed': time.monotonic() - start,
+            'output': b''.join(captured) if capture else b''}
 
 
-def run_rust():
+def run_bounded(command, seconds):
+    return run_bounded_timed(command, seconds)['status']
+
+
+def run_rust(seconds=RUST_BUDGET_SECONDS):
     package, toolchain = (os.environ[key] for key in ('PACKAGE', 'TOOLCHAIN'))
+    wasm = os.environ['WASM'] == 'true'
     cargo = ['cargo', f'+{toolchain}']
-    if os.environ['WASM'] == 'true':
+    if wasm:
+        category = WASM_CATEGORY
         command = ['bash', '-ec',
                    'rustup target add --toolchain "$TOOLCHAIN" wasm32-unknown-unknown; exec "$@"',
                    'rustup-then-check', *cargo, 'check', '--locked', '-p', package,
                    '--target', 'wasm32-unknown-unknown']
+        setup_note = 'bounded budget includes rustup target setup'
     else:
+        category = NATIVE_CATEGORY
         command = [*cargo, 'test', '--locked', '-p', package, '--lib']
-    status = run_bounded(command, 150)
+        setup_note = 'bounded budget includes toolchain invocation setup'
+    result = run_bounded_timed(command, seconds, capture=True)
+    status, elapsed, output = result['status'], result['elapsed'], result['output']
     if status is None:
-        print(f'::warning::{package} exceeded the fast budget; compilation/tests deferred to ready CI')
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-            print(f'- {package}: did not complete within 150s; deferred to ready CI.', file=out)
+        line = check_line(TIMEOUT_DEFERRED, package, category, elapsed,
+                          f'exceeded the {seconds}s bounded budget ({setup_note}); '
+                          'compilation/tests deferred to ready CI, never a pass')
+        print(f'::warning::{line}')
+        append_summary([line])
         return 0
-    return status if status >= 0 else 128 - status
+    if status != 0:
+        cause = f'exit {status}'
+        if status < 0:
+            try:
+                cause = f'terminated by signal {-status} ({signal.Signals(-status).name})'
+            except ValueError:
+                cause = f'terminated by signal {-status}'
+        line = check_line(EXECUTED_FAIL, package, category, elapsed, cause)
+        print(line)
+        append_summary([line])
+        return status if status >= 0 else 128 - status
+    if wasm:
+        line = check_line(EXECUTED_PASS, package, category, elapsed,
+                          f'wasm32 check completed within the {seconds}s budget '
+                          f'({setup_note}); no tests were executed by a check')
+    else:
+        tests = sum(int(n) for n in re.findall(rb'running (\d+) tests?', output))
+        if tests == 0:
+            line = check_line(DEFERRED, package, category, elapsed,
+                              'cargo test --lib exited 0 but ran 0 tests; '
+                              'zero-test execution is not coverage and is '
+                              'deferred to ready CI')
+            print(line)
+            append_summary([line])
+            return 0
+        line = check_line(EXECUTED_PASS, package, category, elapsed,
+                          f'{tests} lib test(s) ran within the {seconds}s budget '
+                          f'({setup_note})')
+    print(line)
+    append_summary([line])
+    return 0
 
 
 def main():
@@ -111,18 +481,41 @@ def main():
         # A manual dispatch supplies no PR comparison, so run workflow lint but
         # do not guess which native or web feature can qualify this revision.
         changes = set()
-    ci, web_files, package, wasm = plan(changes, classification)
-    if web_files:
-        web_configuration()
-    with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-        print(f'lint={str(ci).lower()}\npackage={package}\nwasm={str(wasm).lower()}', file=out)
+    result = plan(changes, classification)
     report = [f'Informational scope: {classification}',
-              'Optimized package, full native/WASM, corpus and governance remain separate.']
-    if not package and classification in ('native', 'web', 'full'):
-        report.append('No safe bounded Rust target for these inputs; compile/test qualification deferred.')
+              'Optimized package, full native/WASM, corpus and governance remain separate '
+              '(deferred to ready/main qualification).']
+    if result.web_files:
+        start = time.monotonic()
+        try:
+            web_configuration()
+        except Exception as exc:
+            line = check_line(EXECUTED_FAIL, 'static-web-configuration', STATIC_CATEGORY,
+                              time.monotonic() - start, f'{type(exc).__name__}: {exc}')
+            print(line)
+            append_summary([f'Informational scope: {classification}', line])
+            raise
+        report.append(check_line(
+            EXECUTED_PASS, 'static-web-configuration', STATIC_CATEGORY,
+            time.monotonic() - start,
+            'bash -n packaging scripts and relative-entry Trunk/SubpathHTML '
+            'configuration checks passed'))
+    if result.package:
+        report.append(f'Bounded Rust target selected: target={result.package} '
+                      f'category={result.category} workspace-closure={result.closure}; '
+                      f'executed by the bounded step within {RUST_BUDGET_SECONDS}s')
+    elif classification in ('native', 'web', 'full'):
+        if result.reason:
+            report.append(check_line(DEFERRED, result.target or 'none',
+                                     result.category or 'bounded-rust', 0.0, result.reason))
+        else:
+            report.append('No safe bounded Rust target for these inputs; '
+                          'compile/test qualification deferred.')
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+        print(f'lint={str(result.lint).lower()}\npackage={result.package}\n'
+              f'wasm={str(result.wasm).lower()}', file=out)
     print('\n'.join(report))
-    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-        print('\n\n'.join(report), file=out)
+    append_summary(report)
 
 
 if __name__ == '__main__':
