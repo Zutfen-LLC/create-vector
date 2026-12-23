@@ -951,3 +951,5 @@ fn type_schema(ty: &Type, depth: usize) -> Value {
 mod conformance;
 #[cfg(test)]
 mod tests;
+
+// CREATE-060-P2-S0 hosted witness: comment-only localized native change (disposable).
