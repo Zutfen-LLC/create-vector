@@ -268,6 +268,70 @@ outside = { path = "../../../outside" }
             with self.assertRaises(DiscoveryError):
                 discover_packages(root)
 
+    def test_unresolved_inherited_workspace_dependency_defers(self):
+        # F03 reproduction: inherited edge with no workspace declaration
+        # must not be silently treated as external and selected.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = synthetic_workspace(Path(tmp))
+            write(root / 'crates' / 'small' / 'Cargo.toml', '''\
+[package]
+name = "small"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+unknown = { workspace = true }
+''')
+            with self.assertRaises(DiscoveryError):
+                discover_packages(root)
+            result = plan({(b'M', b'crates/small/src/lib.rs')}, 'native',
+                          root=root)
+            self.assertEqual(result.package, '')
+            self.assertIn('discovery failed', result.reason)
+
+    def test_malformed_dependency_specifications_defer(self):
+        cases = {
+            'non-string path': 'odd = { path = 123 }\n',
+            'non-table non-string spec': 'odd = 123\n',
+            'malformed workspace flag': 'odd = { workspace = "yes" }\n',
+            'inherited with local path override': (
+                'odd = { workspace = true, path = "../mid" }\n'),
+        }
+        for name, dep in cases.items():
+            with self.subTest(name=name), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = synthetic_workspace(Path(tmp))
+                write(root / 'crates' / 'small' / 'Cargo.toml',
+                      '[package]\nname = "small"\nversion = "0.1.0"\n'
+                      'edition = "2021"\n[dependencies]\n' + dep)
+                with self.assertRaises(DiscoveryError, msg=name):
+                    discover_packages(root)
+                result = plan({(b'M', b'crates/small/src/lib.rs')},
+                              'native', root=root)
+                self.assertEqual(result.package, '', name)
+
+    def test_malformed_inherited_path_defers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = synthetic_workspace(Path(tmp))
+            manifest = (root / 'Cargo.toml').read_text().replace(
+                'small = { path = "crates/small" }', 'small = { path = 123 }')
+            write(root / 'Cargo.toml', manifest)
+            with self.assertRaises(DiscoveryError):
+                discover_packages(root)
+
+    def test_escaping_member_identity_defers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = synthetic_workspace(base / 'ws')
+            write(base / 'outside-member' / 'Cargo.toml',
+                  '[package]\nname = "outside-member"\nversion = "0.1.0"\n')
+            write(base / 'outside-member' / 'src' / 'lib.rs', '')
+            manifest = (root / 'Cargo.toml').read_text().replace(
+                'members = ["crates/*", "apps/*"]',
+                'members = ["../outside-member", "crates/*", "apps/*"]')
+            write(root / 'Cargo.toml', manifest)
+            with self.assertRaises(DiscoveryError):
+                discover_packages(root)
+
 
 class StaticWebConfiguration(unittest.TestCase):
     def test_static_checks_run_when_discovery_fails_type_malformed(self):
@@ -288,6 +352,51 @@ class StaticWebConfiguration(unittest.TestCase):
             write(root / 'apps' / 'webby' / 'Trunk.toml', '[build]\npublic_url = "/"\n')
             with self.assertRaises(AssertionError):
                 web_configuration(root=root)
+
+    def malformed_exclude_workspace(self, root):
+        root = synthetic_workspace(root)
+        write(root / 'packaging' / 'web' / 'package.sh', '#!/bin/bash\ntrue\n')
+        write(root / 'packaging' / 'env.sh', '#!/bin/bash\ntrue\n')
+        manifest = (root / 'Cargo.toml').read_text().replace(
+            'members = ["crates/*", "apps/*"]',
+            'members = ["crates/*", "apps/*"]\nexclude = 123')
+        write(root / 'Cargo.toml', manifest)
+        return root
+
+    def test_plan_marks_web_files_when_discovery_fails(self):
+        # F02 reproduction: malformed exclude=123 destroys Cargo graph
+        # discovery, but static web relevance must not depend on it.
+        web_configuration = helpers['web_configuration']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.malformed_exclude_workspace(Path(tmp))
+            result = plan({(b'M', b'apps/webby/src/main.rs')}, 'web', root=root)
+            self.assertTrue(result.web_files)
+            self.assertEqual(result.package, '')
+            self.assertIn('discovery failed', result.reason)
+            # End-to-end planner/runner: the invalid relative-entry
+            # configuration must still fail through the static runner.
+            write(root / 'apps' / 'webby' / 'Trunk.toml',
+                  '[build]\npublic_url = "/"\n')
+            with self.assertRaises(AssertionError):
+                web_configuration(root=root, discovered=result.discovered)
+            # A healthy relative entry still passes the same path.
+            write(root / 'apps' / 'webby' / 'Trunk.toml',
+                  '[build]\npublic_url = "./"\n')
+            self.assertIsNone(
+                web_configuration(root=root, discovered=result.discovered))
+
+    def test_plan_keeps_packaging_and_trunk_relevance_without_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.malformed_exclude_workspace(Path(tmp))
+            packaging = plan({(b'M', b'packaging/web/package.sh')}, 'web',
+                             root=root)
+            self.assertTrue(packaging.web_files)
+            trunk = plan({(b'M', b'apps/webby/index.html')}, 'web', root=root)
+            self.assertTrue(trunk.web_files)
+            native = plan({(b'M', b'crates/small/src/lib.rs')}, 'native',
+                          root=root)
+            self.assertFalse(native.web_files)
+            self.assertEqual(native.package, '')
 
 
 class BoundedExecution(unittest.TestCase):
@@ -361,17 +470,113 @@ class BoundedExecution(unittest.TestCase):
                 self.fail(f'SIGTERM-ignoring grandchild {pid} survived the timeout sweep')
 
     def test_successful_native_run_reports_executed_pass_with_count(self):
-        script = '#!/bin/sh\necho "running 3 tests"\necho "test result: ok. 3 passed"\n'
+        script = ('#!/bin/sh\n'
+                  'echo "running 3 tests"\n'
+                  'echo "test result: ok. 3 passed; 0 failed; 0 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
         code, summary = self.run_fake(script)
         self.assertEqual(code, 0)
         self.assertIn('EXECUTED — PASS', summary)
         self.assertIn('target=somepkg', summary)
         self.assertIn('category=cargo test --lib', summary)
         self.assertIn('elapsed=', summary)
-        self.assertIn('3 lib test(s) ran', summary)
+        self.assertIn('3 passed of 3 executed', summary)
+
+    def test_all_ignored_result_is_deferred_never_a_pass(self):
+        # F01 reproduction 1: running count present, zero confirmed passes.
+        script = ('#!/bin/sh\n'
+                  'echo "running 2 tests"\n'
+                  'echo "test result: ok. 0 passed; 0 failed; 2 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('DEFERRED', summary)
+        self.assertIn('0 passed', summary)
+        self.assertNotIn('EXECUTED — PASS', summary)
+
+    def test_running_without_completed_result_is_deferred(self):
+        # F01 reproduction 2: truncated/incomplete capture, no result line.
+        script = '#!/bin/sh\necho "running 1 test"\n'
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('DEFERRED', summary)
+        self.assertNotIn('EXECUTED — PASS', summary)
+
+    def test_warning_running_text_does_not_count_as_execution(self):
+        # F01 reproduction 3: warning prose mentions a running count, the
+        # actual completed result proves zero tests.
+        script = ('#!/bin/sh\n'
+                  'echo "warning: see running 5 tests in the notes above"\n'
+                  'echo "running 0 tests"\n'
+                  'echo "test result: ok. 0 passed; 0 failed; 0 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('DEFERRED', summary)
+        self.assertNotIn('EXECUTED — PASS', summary)
+
+    def test_mixed_passed_and_ignored_counts_only_passed(self):
+        script = ('#!/bin/sh\n'
+                  'echo "running 4 tests"\n'
+                  'echo "test result: ok. 2 passed; 0 failed; 2 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('EXECUTED — PASS', summary)
+        self.assertIn('2 passed of 4 executed', summary)
+        self.assertIn('2 ignored', summary)
+
+    def test_malformed_contradictory_or_incomplete_results_are_deferred(self):
+        cases = {
+            'passed exceeds running': (
+                'echo "running 2 tests"\n'
+                'echo "test result: ok. 3 passed; 0 failed; 0 ignored; '
+                '0 measured; 0 filtered out; finished in 0.00s"\n'),
+            'failed result on success exit': (
+                'echo "running 3 tests"\n'
+                'echo "test result: FAILED. 2 passed; 1 failed; 0 ignored; '
+                '0 measured; 0 filtered out; finished in 0.00s"\n'),
+            'shorthand result line': (
+                'echo "running 3 tests"\n'
+                'echo "test result: ok. 3 passed"\n'),
+            'result without running line': (
+                'echo "test result: ok. 3 passed; 0 failed; 0 ignored; '
+                '0 measured; 0 filtered out; finished in 0.00s"\n'),
+            'two running lines one result': (
+                'echo "running 3 tests"\n'
+                'echo "running 3 tests"\n'
+                'echo "test result: ok. 3 passed; 0 failed; 0 ignored; '
+                '0 measured; 0 filtered out; finished in 0.00s"\n'),
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name):
+                code, summary = self.run_fake('#!/bin/sh\n' + body)
+                self.assertEqual(code, 0, name)
+                self.assertIn('DEFERRED', summary, name)
+                self.assertNotIn('EXECUTED — PASS', summary, name)
+
+    def test_incomplete_capture_is_deferred_never_a_pass(self):
+        # The bounded runner caps retained capture; accounting over a
+        # truncated capture is unproven coverage even when the retained
+        # prefix contains a passing result. The old runner silently
+        # dropped overflow, so this fails there behaviorally.
+        helpers['CAPTURE_LIMIT_BYTES'] = 512
+        self.addCleanup(helpers.pop, 'CAPTURE_LIMIT_BYTES', None)
+        script = ('#!/bin/sh\n'
+                  'head -c 8192 /dev/zero | tr "\\0" "x"\n'
+                  'echo "running 3 tests"\n'
+                  'echo "test result: ok. 3 passed; 0 failed; 0 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
+        code, summary = self.run_fake(script)
+        self.assertEqual(code, 0)
+        self.assertIn('DEFERRED', summary)
+        self.assertNotIn('EXECUTED — PASS', summary)
 
     def test_zero_test_run_is_deferred_never_a_pass(self):
-        script = '#!/bin/sh\necho "running 0 tests"\n'
+        script = ('#!/bin/sh\n'
+                  'echo "running 0 tests"\n'
+                  'echo "test result: ok. 0 passed; 0 failed; 0 ignored; '
+                  '0 measured; 0 filtered out; finished in 0.00s"\n')
         code, summary = self.run_fake(script)
         self.assertEqual(code, 0)
         self.assertIn('DEFERRED', summary)
