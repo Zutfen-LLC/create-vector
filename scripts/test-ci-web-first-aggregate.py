@@ -68,6 +68,25 @@ class TestWebFirstAggregate(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
 
+    def test_main_d7_requires_proof_validation_and_only_expected_skips(self):
+        for scope in ("docs", "ci-logic"):
+            good = dict(EVENT_NAME="push", SCOPE=scope, PLATFORMS_WEB="false",
+                        PUSH_TARGET_RESULT="success", GATE_RESULT="skipped", WEB_RESULT="skipped",
+                        D7_RESULT="success")
+            self.assertEqual(evaluate(**good), [])
+            for key, values in {"D7_RESULT": (None, "failure", "skipped", "cancelled"),
+                                "GATE_RESULT": (None, "success", "cancelled"),
+                                "WEB_RESULT": (None, "success", "cancelled"),
+                                "PUSH_TARGET_RESULT": (None, "failure", "skipped", "cancelled"),
+                                "PLATFORMS_RESULT": (None, "failure", "skipped", "cancelled"),
+                                "PLATFORMS_WEB": (None, "true", "False"),
+                                "SCOPE": (None, "full", "unknown"),
+                                "FAST_RESULT": (None, "success"), "AFFINITY_RESULT": (None, "success"),
+                                "EVENT_NAME": ("schedule", "workflow_dispatch")}.items():
+                for value in values:
+                    with self.subTest(scope=scope, key=key, value=value):
+                        self.assertTrue(evaluate(**(good | {key: value})))
+
     def test_vector_schedule_requires_web_and_selector(self):
         self.assertEqual(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success"), [])
         self.assertTrue(evaluate(EVENT_NAME="schedule", AFFINITY_RESULT="success", PLATFORMS_RESULT="skipped",

@@ -17,7 +17,7 @@ jobs:
 
   gate:
     needs: platforms
-    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && false)) && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')) }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && false)) && !((github.event_name == 'pull_request' || github.event_name == 'push') && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')) }}
     # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
     # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
     permissions:
@@ -109,6 +109,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # The draft selector reads commits and a trusted base blob, not the
+          # candidate worktree. Only the informational job needs the full tree.
+          sparse-checkout: ${{ github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft') && '/.gitignore' || '' }}
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: pick
         env:
@@ -121,6 +125,16 @@ jobs:
           PR_ACTION: ${{ github.event.action }}
         run: |
           emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
+          if [ "$EVENT" = push ]; then
+            scope=$(python3 -I scripts/ci-main-push-scope.py) || exit 1
+            case "$scope" in
+              docs|ci-logic) emit "web=false" "scope=$scope" ;;
+              full) emit "web=true" "scope=full" ;;
+              *) echo "::error::Invalid main push scope"; exit 1 ;;
+            esac
+            echo "::notice::Main push scope: $scope"
+            exit 0
+          fi
           if [ "$EVENT" != pull_request ]; then
             emit "web=true" "scope=full"
             exit 0
@@ -275,7 +289,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: CI regression tests
-        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && python3 scripts/test-ci-fast-feedback.py && python3 scripts/ci-generate-pr-workflow.py --check
+        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && python3 scripts/test-ci-main-push-scope.py && python3 scripts/test-ci-fast-feedback.py && python3 scripts/ci-generate-pr-workflow.py --check
       - name: Verify selection and configuration
         env:
           SELECTOR: ${{ needs.platforms.result }}
@@ -342,17 +356,28 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          # D7 replays the complete push (including non-first-parent merges).
+          fetch-depth: ${{ github.event_name == 'push' && needs.platforms.outputs.web == 'false' && '0' || '2' }}
           persist-credentials: false
+      - name: Verify main push target
+        id: push-target
+        if: github.event_name == 'push'
+        run: python3 -I scripts/ci-main-push-scope.py --verify-target
       - name: Test aggregate logic
-        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py
-      - name: Execute ready docs and CI logic validation
+        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && python3 scripts/test-ci-main-push-scope.py
+      - name: Execute D7 docs and CI logic validation
         id: d7
-        if: github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft' && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')
+        if: (github.event_name == 'push' || (github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft')) && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')
         env:
+          EVENT: ${{ github.event_name }}
           EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          SCOPE: ${{ needs.platforms.outputs.scope }}
         run: |
-          git diff --check "$EVENT_BASE" HEAD --
+          if [ "$EVENT" = push ]; then
+            python3 -I scripts/ci-main-push-scope.py --validate-d7 "$SCOPE"
+          else
+            git diff --check "$EVENT_BASE" HEAD --
+          fi
           python3 scripts/ci-check-ready-docs.py
           python3 scripts/test-ci-fast-feedback.py
       - name: Check live PR identity
@@ -377,6 +402,7 @@ jobs:
       - name: Check Tier 1 legs
         env:
           LIVE_PR_RESULT: ${{ steps.live-pr.outcome }}
+          PUSH_TARGET_RESULT: ${{ steps.push-target.outcome }}
           D7_RESULT: ${{ steps.d7.outcome }}
           COLD_FULL: ${{ false }}
           AFFINITY_RESULT: skipped
