@@ -82,6 +82,8 @@ class WorkflowTriggers(unittest.TestCase):
             self.assertIn('python3 scripts/ci-check-ready-docs.py', aggregate)
             selector = block(workflow, 'platforms', 2)
             self.assertIn('git show "$BASE:scripts/ci-d7-proof.py"', selector)
+            self.assertIn('git show "$BASE:scripts/ci-change-scope.py"', selector)
+            self.assertNotRegex(selector, r'python3\s+scripts/')
             self.assertIn('[[ "$audit" == "$scope" ]] || scope=full', selector)
 
     def test_affinity_caller_does_not_share_the_standalone_group(self):

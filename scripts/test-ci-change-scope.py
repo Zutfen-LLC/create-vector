@@ -18,7 +18,8 @@ class Scope(unittest.TestCase):
             root = Path(tmp).resolve()
             path = root / 'doc.md'
             (root / 'present file.md').touch()
-            for text in ("[missing](<missing file.md>)\n", "[missing](missing.md 'title')\n"):
+            for text in ("[missing](<missing file.md>)\n", "[missing](missing.md 'title')\n",
+                         "10. Example\n\n    [missing](missing.md)\n", "> [used][ref]\n> [ref]: missing.md\n"):
                 path.write_text(text)
                 with self.assertRaisesRegex(ValueError, 'missing'):
                     DOC_CHECK(path, root)

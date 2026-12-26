@@ -147,7 +147,14 @@ jobs:
             emit "web=true" "scope=full"
             exit 0
           fi
-          scope=$(python3 scripts/ci-change-scope.py "$BASE" "$HEAD_SHA")
+          scope=full
+          # This runner consumes candidate Git objects as data. Neither the
+          # selector nor the D7 authorization executes code from the PR tree.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$BASE_REF" == main && "$BASE_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            if source=$(git show "$BASE:scripts/ci-change-scope.py"); then
+              scope=$(python3 -I - "$BASE" "$HEAD_SHA" <<< "$source") || scope=full
+            fi
+          fi
           if [[ "$scope" == docs || "$scope" == ci-logic ]] && [[ "$DRAFT" == false && "$PR_ACTION" != converted_to_draft ]]; then
             audit=full
             if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$BASE_REF" == main && "$BASE_REPO" == "$GITHUB_REPOSITORY" ]]; then

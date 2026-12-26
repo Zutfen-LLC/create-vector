@@ -18,6 +18,9 @@ FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 def prose(text):
     fence = None
     for line in text.splitlines():
+        # Check list continuations and blockquoted references rather than
+        # treating their indentation as proof of a literal code example.
+        line = re.sub(r'^(?:[ \t]*>[ \t]?)+', '', line).lstrip(' \t')
         match = FENCE.match(line)
         if fence:
             if match and match[1].startswith(fence) and not match[2].strip():
@@ -26,10 +29,9 @@ def prose(text):
         if match:
             fence = match[1]
             continue
-        if not line.startswith(('    ', '\t')):
-            # Hide link-like examples after an inline code opener without hiding
-            # legitimate links whose visible label contains an inline code span.
-            yield re.sub(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)', '', line)
+        # Hide link-like examples after an inline code opener without hiding
+        # legitimate links whose visible label contains an inline code span.
+        yield re.sub(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)', '', line)
 
 
 def validate(path, root):
