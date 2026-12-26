@@ -35,7 +35,7 @@ class TestWebFirstAggregate(unittest.TestCase):
         self.assertEqual(evaluate(), [])
 
     def test_docs_only_web_skip_passes(self):
-        self.assertEqual(evaluate(WEB_RESULT="skipped", PLATFORMS_WEB="false", SCOPE="docs"), [])
+        self.assertEqual(evaluate(GATE_RESULT="skipped", WEB_RESULT="skipped", PLATFORMS_WEB="false", SCOPE="docs", D7_RESULT="success"), [])
 
     def test_web_skipped_when_selected_fails(self):
         self.assertTrue(evaluate(WEB_RESULT="skipped"))
@@ -111,11 +111,19 @@ class TestWebFirstAggregate(unittest.TestCase):
             with self.subTest(**kw):
                 self.assertTrue(evaluate(**kw))
 
-    def test_docs_or_ci_logic_do_not_excuse_missing_native_gate(self):
+    def test_docs_or_ci_logic_require_executed_d7_exact_skips_and_live_identity(self):
         for scope in ("docs", "ci-logic"):
-            self.assertEqual(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped"), [])
-            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", GATE_RESULT="skipped"))
-            self.assertTrue(evaluate(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", EVENT_NAME="schedule"))
+            good = dict(SCOPE=scope, PLATFORMS_WEB="false", WEB_RESULT="skipped", GATE_RESULT="skipped", D7_RESULT="success")
+            self.assertEqual(evaluate(**good), [])
+            self.assertEqual(evaluate(**(good | {"PR_ACTION": "ready_for_review"})), [])
+            for key, values in {"D7_RESULT": (None, "failure", "skipped", "cancelled"),
+                                "GATE_RESULT": (None, "success", "failure"), "WEB_RESULT": (None, "success", "failure"),
+                                "LIVE_PR_RESULT": (None, "failure"), "PR_DRAFT": ("true", None),
+                                "PR_ACTION": ("converted_to_draft",), "EVENT_NAME": ("schedule", "push", "workflow_dispatch"),
+                                "PLATFORMS_RESULT": ("failure", "skipped"), "SCOPE": ("full", "unknown")}.items():
+                for value in values:
+                    with self.subTest(scope=scope, key=key, value=value):
+                        self.assertTrue(evaluate(**(good | {key: value})))
 
 
 if __name__ == "__main__":

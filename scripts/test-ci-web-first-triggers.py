@@ -56,19 +56,46 @@ class WorkflowTriggers(unittest.TestCase):
         self.assertNotIn('cold-cache-clear:', required)
         self.assertNotIn('cache-prune:', required)
 
+    def test_pr_aggregate_identity_is_selected_before_any_job_runs(self):
+        required = (WORKFLOWS / 'ci-qualification.yml').read_text()
+        aggregate = block(required, 'web-first', 2)
+        # Exactly one aggregate job, with a total event-only name expression.
+        # Two conditionally skipped jobs would still expose both check names.
+        names = re.findall(r'(?m)^    name: .*web-first (?:aggregate|draft feedback).*$', required)
+        self.assertEqual(len(names), 1)
+        self.assertIn(names[0], aggregate)
+        self.assertRegex(names[0], r"^    name: \$\{\{ toJSON\(github\.event\.pull_request\.draft\) == 'false' "
+                         r"&& github\.event\.action != 'converted_to_draft' "
+                         r"&& 'web-first aggregate' \|\| 'web-first draft feedback' \}\}$")
+
     def test_required_job_evaluates_failed_skipped_and_cancelled_dependencies(self):
         required = (WORKFLOWS / 'ci-qualification.yml').read_text()
         aggregate = block(required, 'web-first', 2)
-        self.assertRegex(aggregate, r'(?m)^    name: web-first aggregate$')
         self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ !cancelled\(\) \}\}$')
         self.assertIn('steps.live-pr.outcome', aggregate)
         self.assertIn('git show -s --format=%P HEAD', aggregate)
         self.assertIn('.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head', aggregate)
+        self.assertIn('$d7 != "success" or .merge_commit_sha == $integration', aggregate)
         self.assertIn('fetch-depth: 2', aggregate)
         self.assertIn('run: python3 scripts/ci-web-first-aggregate.py', aggregate)
         self.assertIn('run: python3 scripts/ci-generate-pr-workflow.py --check', aggregate)
         subprocess.run([sys.executable, str(WORKFLOWS.parents[1] /
                        'scripts/ci-generate-pr-workflow.py'), '--check'], check=True)
+
+    def test_d7_projects_without_changing_non_pr_triggers_or_permissions(self):
+        for name in ('ci.yml', 'ci-qualification.yml'):
+            workflow = (WORKFLOWS / name).read_text()
+            self.assertIn("!(github.event_name == 'pull_request' && needs.platforms.result == 'success'", block(workflow, 'gate', 2))
+            aggregate = block(workflow, 'web-first', 2)
+            self.assertIn("if: github.event_name == 'pull_request' &&", aggregate)
+            self.assertIn('D7_RESULT: ${{ steps.d7.outcome }}', aggregate)
+            self.assertIn('python3 scripts/test-ci-fast-feedback.py', aggregate)
+            self.assertIn('python3 scripts/ci-check-ready-docs.py', aggregate)
+            selector = block(workflow, 'platforms', 2)
+            self.assertIn('git show "$BASE:scripts/ci-d7-proof.py"', selector)
+            self.assertIn('git show "$BASE:scripts/ci-change-scope.py"', selector)
+            self.assertNotRegex(selector, r'python3\s+scripts/')
+            self.assertIn('[[ "$audit" == "$scope" ]] || scope=full', selector)
 
     def test_affinity_caller_does_not_share_the_standalone_group(self):
         workflow = (WORKFLOWS / 'affinity-corpus.yml').read_text()

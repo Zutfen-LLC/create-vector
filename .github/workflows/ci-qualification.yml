@@ -17,7 +17,7 @@ jobs:
 
   gate:
     needs: platforms
-    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && false)) }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && false)) && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')) }}
     # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
     # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
     permissions:
@@ -115,13 +115,34 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
+          PR_ACTION: ${{ github.event.action }}
         run: |
           emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
           if [ "$EVENT" != pull_request ]; then
             emit "web=true" "scope=full"
             exit 0
           fi
-          scope=$(python3 scripts/ci-change-scope.py "$BASE" "$HEAD_SHA")
+          scope=full
+          # This runner consumes candidate Git objects as data. Neither the
+          # selector nor the D7 authorization executes code from the PR tree.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$BASE_REF" == main && "$BASE_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            if source=$(git show "$BASE:scripts/ci-change-scope.py"); then
+              scope=$(python3 -I - "$BASE" "$HEAD_SHA" <<< "$source") || scope=full
+            fi
+          fi
+          if [[ "$scope" == docs || "$scope" == ci-logic ]] && [[ "$DRAFT" == false && "$PR_ACTION" != converted_to_draft ]]; then
+            audit=full
+            if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$BASE_REF" == main && "$BASE_REPO" == "$GITHUB_REPOSITORY" ]]; then
+              # Missing on the first D7 draft's base: deliberately run full coverage.
+              if source=$(git show "$BASE:scripts/ci-d7-proof.py"); then
+                audit=$(python3 -I - "$BASE" "$HEAD_SHA" "$GITHUB_SHA" <<< "$source") || audit=full
+              fi
+            fi
+            [[ "$audit" == "$scope" ]] || scope=full
+          fi
           case "$scope" in
             docs|ci-logic) web=false ;;
             native|web|full|unknown) web=true ;;
@@ -304,7 +325,7 @@ jobs:
         run: python3 scripts/ci-fast-feedback.py rust
 
   web-first:
-    name: web-first aggregate
+    name: ${{ toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft' && 'web-first aggregate' || 'web-first draft feedback' }}
     needs: [fast-feedback, gate, platforms, web]
     # Override implicit success() to evaluate dependency failures/skips, but let
     # GitHub cancel this check (rather than continue with always()).
@@ -325,6 +346,15 @@ jobs:
           persist-credentials: false
       - name: Test aggregate logic
         run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py
+      - name: Execute ready docs and CI logic validation
+        id: d7
+        if: github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft' && needs.platforms.result == 'success' && needs.platforms.outputs.web == 'false' && (needs.platforms.outputs.scope == 'docs' || needs.platforms.outputs.scope == 'ci-logic')
+        env:
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --check "$EVENT_BASE" HEAD --
+          python3 scripts/ci-check-ready-docs.py
+          python3 scripts/test-ci-fast-feedback.py
       - name: Check live PR identity
         id: live-pr
         shell: bash
@@ -334,18 +364,20 @@ jobs:
           PR_NUMBER: ${{ github.event.number }}
           EVENT_BASE: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          D7_OUTCOME: ${{ steps.d7.outcome }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$EVENT_BASE $EVENT_HEAD"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
-            --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" \
-            '.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head'
+            --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" --arg integration "$GITHUB_SHA" --arg d7 "$D7_OUTCOME" \
+            '.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head and ($d7 != "success" or .merge_commit_sha == $integration)'
           printf 'Qualified integration=%s base=%s head=%s\n' "$GITHUB_SHA" "$EVENT_BASE" "$EVENT_HEAD"
       - name: Verify the generated PR workflow contract
         run: python3 scripts/ci-generate-pr-workflow.py --check
       - name: Check Tier 1 legs
         env:
           LIVE_PR_RESULT: ${{ steps.live-pr.outcome }}
+          D7_RESULT: ${{ steps.d7.outcome }}
           COLD_FULL: ${{ false }}
           AFFINITY_RESULT: skipped
           PR_ACTION: ${{ github.event.action }}

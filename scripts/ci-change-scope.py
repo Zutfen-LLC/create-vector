@@ -31,14 +31,20 @@ def records(raw):
 
 
 def classify(*streams):
-    changes = {change for raw in streams for change in records(raw)}
+    evidence = [set(records(raw)) for raw in streams]
+    changes = set().union(*evidence)
     paths = {path for _, path in changes}
     if not changes or any(status == b"T" for status, _ in changes):
         return "full"
-    if paths <= DOCS:
-        return "docs"
+    # A ready lint-only verdict needs two positive, consistent proofs, not
+    # merely a lack of recognized product files. Renames are D+A here.
     if paths <= DOCS | CI_LOGIC:
-        return "ci-logic"
+        if len(evidence) == 2 and evidence[0] == evidence[1] and all(s == b"M" for s, _ in changes):
+            if paths <= DOCS:
+                return "docs"
+            if paths <= CI_LOGIC:
+                return "ci-logic"
+        return "full"
     if any(p.startswith((b"packaging/web/", b"apps/photocraft-web/", b"apps/vectorcraft-web/"))
            for p in paths):
         return "web"
@@ -68,7 +74,18 @@ def pr_streams(base, head):
 
 
 def select(base, head):
-    return classify(*pr_streams(base, head))
+    scope = classify(*pr_streams(base, head))
+    if scope in {"docs", "ci-logic"}:
+        # Identical path/status is not enough if conflict resolution changes the
+        # postimage. Compare blobs and reject file-mode changes/special files.
+        proof = git("diff", "--no-ext-diff", "--no-renames", "--raw", "--no-abbrev", "-z", base, "HEAD", "--")
+        ancestor = git("merge-base", base, head).decode("ascii").strip()
+        if proof != git("diff", "--no-ext-diff", "--no-renames", "--raw", "--no-abbrev", "-z", ancestor, head, "--"):
+            return "full"
+        if any(not re.fullmatch(rb":(100644|100755) \1 [0-9a-f]{40} [0-9a-f]{40} M", header)
+               for header in proof.split(b"\0")[:-1:2]):
+            return "full"
+    return scope
 
 
 def main():
