@@ -19,12 +19,16 @@ class Scope(unittest.TestCase):
             path = root / 'doc.md'
             (root / 'present file.md').touch()
             for text in ("[missing](<missing file.md>)\n", "[missing](missing.md 'title')\n",
-                         "10. Example\n\n    [missing](missing.md)\n", "> [used][ref]\n> [ref]: missing.md\n"):
+                         "10. Example\n\n    [missing](missing.md)\n", "> [used][ref]\n> [ref]: missing.md\n",
+                         "1. [ref]: missing.md\n\n[used][ref]\n"):
                 path.write_text(text)
                 with self.assertRaisesRegex(ValueError, 'missing'):
                     DOC_CHECK(path, root)
             path.write_text("[found](<present file.md> 'title')\n```md\n[example](missing.md)\n```\n")
             DOC_CHECK(path, root)
+            path.write_text("> ```md\n> [example](not-a-link.md)\n\n[missing](missing.md)\n")
+            with self.assertRaisesRegex(ValueError, 'nested'):
+                DOC_CHECK(path, root)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-c", "user.name=CI", "-c",

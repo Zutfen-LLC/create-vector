@@ -13,25 +13,32 @@ TITLE = r'''(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?'''
 INLINE = re.compile(r'\]\([ \t]*' + DEST + TITLE + r'[ \t]*\)')
 REFERENCE = re.compile(r'(?m)^ {0,3}\[[^\]\n]+\]:[ \t]*' + DEST + TITLE + r'[ \t]*$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+CONTAINER = re.compile(r'^[ \t]*(?:>[ \t]?|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)')
 
 
 def prose(text):
     fence = None
-    for line in text.splitlines():
-        # Check list continuations and blockquoted references rather than
-        # treating their indentation as proof of a literal code example.
-        line = re.sub(r'^(?:[ \t]*>[ \t]?)+', '', line).lstrip(' \t')
-        match = FENCE.match(line)
+    for original in text.splitlines():
+        match = FENCE.match(original)
         if fence:
             if match and match[1].startswith(fence) and not match[2].strip():
                 fence = None
             continue
-        if match:
+        if match and (match[1][0] != '`' or '`' not in match[2]):
             fence = match[1]
             continue
+        line = original
+        while container := CONTAINER.match(line):
+            line = line[container.end():]
+        line = line.lstrip(' \t')
+        if FENCE.match(line):
+            # Do not suppress subsequent prose based on an ambiguous container.
+            raise ValueError('unsupported nested or ambiguous Markdown fence')
         # Hide link-like examples after an inline code opener without hiding
         # legitimate links whose visible label contains an inline code span.
         yield re.sub(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)', '', line)
+    if fence:
+        raise ValueError('unclosed Markdown fence')
 
 
 def validate(path, root):
