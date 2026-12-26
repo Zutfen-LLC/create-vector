@@ -325,7 +325,7 @@ jobs:
         run: python3 scripts/ci-fast-feedback.py rust
 
   web-first:
-    name: web-first aggregate
+    name: ${{ toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft' && 'web-first aggregate' || 'web-first draft feedback' }}
     needs: [fast-feedback, gate, platforms, web]
     # Override implicit success() to evaluate dependency failures/skips, but let
     # GitHub cancel this check (rather than continue with always()).

@@ -26,6 +26,11 @@ concurrency:
 '''
 COMMON = {'gate', 'platforms', 'web', 'fast-feedback', 'web-first'}
 PHOTO = {'git-sources', 'turn', 'test-without-heif'}
+# Pick the one job's check name from the event, not whether its steps run.
+# A skipped job with a static required name would still publish that name.
+PR_AGGREGATE_NAME = ("${{ toJSON(github.event.pull_request.draft) == 'false' "
+                     "&& github.event.action != 'converted_to_draft' "
+                     "&& 'web-first aggregate' || 'web-first draft feedback' }}")
 
 
 def render(source):
@@ -48,7 +53,7 @@ def render(source):
             body = body.replace('      cache-replace: true\n', '      cache-replace: false\n')
         if name == 'web-first':
             assert body.count('name: extended CI aggregate') == 1
-            body = body.replace('name: extended CI aggregate', 'name: web-first aggregate')
+            body = body.replace('name: extended CI aggregate', f'name: {PR_AGGREGATE_NAME}')
             body = body.replace('platforms, web, affinity-full]', 'platforms, web]')
             body = body.replace('          AFFINITY_RESULT: ${{ needs.affinity-full.result }}',
                                 '          AFFINITY_RESULT: skipped')
@@ -64,7 +69,7 @@ def render(source):
                     'false', result)
     if re.search(r'\binputs\.', result):
         raise ValueError('unknown dispatch input in PR workflow')
-    if result.count('    name: web-first aggregate\n') != 1:
+    if result.count(f'    name: {PR_AGGREGATE_NAME}\n') != 1:
         raise ValueError('required identity missing or ambiguous')
     return result
 

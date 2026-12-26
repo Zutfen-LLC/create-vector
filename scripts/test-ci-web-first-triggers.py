@@ -56,10 +56,21 @@ class WorkflowTriggers(unittest.TestCase):
         self.assertNotIn('cold-cache-clear:', required)
         self.assertNotIn('cache-prune:', required)
 
+    def test_pr_aggregate_identity_is_selected_before_any_job_runs(self):
+        required = (WORKFLOWS / 'ci-qualification.yml').read_text()
+        aggregate = block(required, 'web-first', 2)
+        # Exactly one aggregate job, with a total event-only name expression.
+        # Two conditionally skipped jobs would still expose both check names.
+        names = re.findall(r'(?m)^    name: .*web-first (?:aggregate|draft feedback).*$', required)
+        self.assertEqual(len(names), 1)
+        self.assertIn(names[0], aggregate)
+        self.assertRegex(names[0], r"^    name: \$\{\{ toJSON\(github\.event\.pull_request\.draft\) == 'false' "
+                         r"&& github\.event\.action != 'converted_to_draft' "
+                         r"&& 'web-first aggregate' \|\| 'web-first draft feedback' \}\}$")
+
     def test_required_job_evaluates_failed_skipped_and_cancelled_dependencies(self):
         required = (WORKFLOWS / 'ci-qualification.yml').read_text()
         aggregate = block(required, 'web-first', 2)
-        self.assertRegex(aggregate, r'(?m)^    name: web-first aggregate$')
         self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ !cancelled\(\) \}\}$')
         self.assertIn('steps.live-pr.outcome', aggregate)
         self.assertIn('git show -s --format=%P HEAD', aggregate)
