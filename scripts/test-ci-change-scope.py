@@ -88,6 +88,32 @@ class Scope(unittest.TestCase):
             with self.subTest(pair=pair):
                 self.assertEqual(CLASSIFY(*pair), "full")
 
+    def test_product_or_mixed_changes_cannot_use_d7(self):
+        docs = b"docs/ci-policy.md"
+        logic = b"scripts/test-ci-change-scope.py"
+        native = b"crates/engine/src/lib.rs"
+        web = b"apps/vectorcraft-web/src/main.rs"
+        aggregate = runpy.run_path(str(SCRIPT.with_name('ci-web-first-aggregate.py')))["evaluate"]
+        for paths, expected in (((native,), "native"), ((web,), "web"),
+                                ((docs, native), "full"), ((logic, web), "web"),
+                                ((docs, logic), "full")):
+            with self.subTest(paths=paths):
+                diff = b"".join(b"M\0" + path + b"\0" for path in paths)
+                raw = b"".join(b":100644 100644 " + b"a"*40 + b" " + b"b"*40 + b" M\0" + path + b"\0"
+                               for path in paths)
+                scope = CLASSIFY(diff, diff)
+                self.assertEqual(scope, expected)
+                self.assertEqual(D7(raw, raw), "full")
+                ready = dict(EVENT_NAME="pull_request", PR_ACTION="synchronize", PR_DRAFT="false",
+                             PLATFORMS_RESULT="success", PLATFORMS_WEB="true", SCOPE=scope,
+                             LIVE_PR_RESULT="success", FAST_RESULT="skipped", AFFINITY_RESULT="skipped",
+                             GATE_RESULT="success", WEB_RESULT="success", D7_RESULT="skipped")
+                self.assertEqual(aggregate(ready), [])
+                for leg in ("GATE_RESULT", "WEB_RESULT"):
+                    self.assertTrue(aggregate(ready | {leg: "skipped"}))
+                self.assertTrue(aggregate(ready | {"PLATFORMS_WEB": "false", "GATE_RESULT": "skipped",
+                                                  "WEB_RESULT": "skipped", "D7_RESULT": "success"}))
+
     def test_base_owned_proof_is_independent_and_binds_blob_pairs(self):
         raw = b':100644 100644 ' + b'a'*40 + b' ' + b'b'*40 + b' M\0'
         docs = raw + b'docs/ci-policy.md\0'
