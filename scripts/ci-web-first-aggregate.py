@@ -42,13 +42,20 @@ def evaluate(env):
     if env.get("FAST_RESULT") != "skipped":
         problems.append("full qualification must not use the informational job")
     scope = env.get("SCOPE")
+    d7 = event == "pull_request" and platforms == "success" and scope in {"docs", "ci-logic"}
     expected_web = {"docs": "false", "ci-logic": "false", "native": "true", "web": "true", "full": "true"}
     if platforms == "success" and (scope not in expected_web or expected_web[scope] != platforms_web):
         problems.append("missing or contradictory selector scope")
     if platforms == "success" and event != "pull_request" and scope != "full":
         problems.append("non-PR qualification must use full scope")
-    if gate != "success":
-        problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
+    if d7:
+        if gate != "skipped" or web != "skipped" or env.get("D7_RESULT") != "success":
+            problems.append("docs/CI qualification requires executed D7 checks and only the expected heavy skips")
+    else:
+        if gate != "success":
+            problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
+        if env.get("D7_RESULT", "skipped") != "skipped":
+            problems.append("D7 step is restricted to positively proved ready scopes")
 
     valid_selection = platforms == "success" and platforms_web in ("true", "false")
     if platforms == "success":

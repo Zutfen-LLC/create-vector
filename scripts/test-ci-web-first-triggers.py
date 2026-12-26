@@ -64,11 +64,25 @@ class WorkflowTriggers(unittest.TestCase):
         self.assertIn('steps.live-pr.outcome', aggregate)
         self.assertIn('git show -s --format=%P HEAD', aggregate)
         self.assertIn('.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head', aggregate)
+        self.assertIn('$d7 != "success" or .merge_commit_sha == $integration', aggregate)
         self.assertIn('fetch-depth: 2', aggregate)
         self.assertIn('run: python3 scripts/ci-web-first-aggregate.py', aggregate)
         self.assertIn('run: python3 scripts/ci-generate-pr-workflow.py --check', aggregate)
         subprocess.run([sys.executable, str(WORKFLOWS.parents[1] /
                        'scripts/ci-generate-pr-workflow.py'), '--check'], check=True)
+
+    def test_d7_projects_without_changing_non_pr_triggers_or_permissions(self):
+        for name in ('ci.yml', 'ci-qualification.yml'):
+            workflow = (WORKFLOWS / name).read_text()
+            self.assertIn("!(github.event_name == 'pull_request' && needs.platforms.result == 'success'", block(workflow, 'gate', 2))
+            aggregate = block(workflow, 'web-first', 2)
+            self.assertIn("if: github.event_name == 'pull_request' &&", aggregate)
+            self.assertIn('D7_RESULT: ${{ steps.d7.outcome }}', aggregate)
+            self.assertIn('python3 scripts/test-ci-fast-feedback.py', aggregate)
+            self.assertIn('python3 scripts/ci-check-ready-docs.py', aggregate)
+            selector = block(workflow, 'platforms', 2)
+            self.assertIn('git show "$BASE:scripts/ci-d7-proof.py"', selector)
+            self.assertIn('[[ "$audit" == "$scope" ]] || scope=full', selector)
 
     def test_affinity_caller_does_not_share_the_standalone_group(self):
         workflow = (WORKFLOWS / 'affinity-corpus.yml').read_text()
