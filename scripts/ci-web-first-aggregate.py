@@ -34,6 +34,8 @@ def evaluate(env):
             return ["missing or stale exact PR qualification"]
     elif event not in {"push", "schedule", "workflow_dispatch"}:
         return ["unrecognized qualification event"]
+    if event == "push" and env.get("PUSH_TARGET_RESULT") != "success":
+        return ["missing or incorrect main push target"]
 
     problems = []
     cold_full = event == "schedule" or (event == "workflow_dispatch" and env.get("COLD_FULL") == "true")
@@ -42,12 +44,12 @@ def evaluate(env):
     if env.get("FAST_RESULT") != "skipped":
         problems.append("full qualification must not use the informational job")
     scope = env.get("SCOPE")
-    d7 = event == "pull_request" and platforms == "success" and scope in {"docs", "ci-logic"}
+    d7 = event in {"pull_request", "push"} and platforms == "success" and scope in {"docs", "ci-logic"}
     expected_web = {"docs": "false", "ci-logic": "false", "native": "true", "web": "true", "full": "true"}
     if platforms == "success" and (scope not in expected_web or expected_web[scope] != platforms_web):
         problems.append("missing or contradictory selector scope")
-    if platforms == "success" and event != "pull_request" and scope != "full":
-        problems.append("non-PR qualification must use full scope")
+    if platforms == "success" and event != "pull_request" and not d7 and scope != "full":
+        problems.append("extended qualification without D7 must use full scope")
     if d7:
         if gate != "skipped" or web != "skipped" or env.get("D7_RESULT") != "success":
             problems.append("docs/CI qualification requires executed D7 checks and only the expected heavy skips")
@@ -55,14 +57,14 @@ def evaluate(env):
         if gate != "success":
             problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
         if env.get("D7_RESULT", "skipped") != "skipped":
-            problems.append("D7 step is restricted to positively proved ready scopes")
+            problems.append("D7 step is restricted to positively proved ready or main scopes")
 
     valid_selection = platforms == "success" and platforms_web in ("true", "false")
     if platforms == "success":
         if platforms_web not in ("true", "false"):
             problems.append(f"invalid selector web output: {platforms_web!r}")
-        elif platforms_web == "false" and event != "pull_request":
-            problems.append("documentation-only web selection is restricted to pull requests")
+        elif platforms_web == "false" and not d7:
+            problems.append("web selection may narrow only for proved D7 scopes")
             valid_selection = False
     elif platforms != "failure":
         problems.append(f"selector unexpectedly {platforms or 'missing'}")

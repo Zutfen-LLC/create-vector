@@ -22,10 +22,19 @@ code. The ready aggregate must observe successful D7 validation (diff hygiene, d
 links where applicable, and CI regressions) and a live exact integration; the native gate and
 optimized web package must both be skipped on that path.
 
-Product edits, mixed classes, additions, renames, deletions, workflow/generator changes, and
-uncertain routing cannot use D7. They retain native qualification and optimized packaging;
-localized Rust edits retain the existing dependency-aware native path. An unverifiable, malformed
-or empty PR comparison cannot qualify a merge. Main, schedules and full dispatches do not narrow.
+Ordinary pushes to Vector `main` can use the same D7 classes. The selector verifies the event
+repository and ref, the actual `after` checkout, and that `before` is an ancestor. It uses the
+proof from `before` on the complete `before` → `after` tree delta, not the last commit or the
+previous PR result. The extended aggregate rechecks the target and requires successful D7
+validation against `after` plus both heavy skips. This is post-merge evidence, not PR or release
+qualification.
+
+Product edits, mixed classes, additions, renames, deletions, workflow/build/dependency changes
+and uncertain routing cannot use D7. They retain native qualification and optimized packaging;
+localized ready PR Rust edits retain the existing dependency-aware native path. Missing push
+history or proof, forced updates and empty deltas fall back to full when `after` is verifiable;
+an unverifiable `after` fails visibly. Schedules, explicit full/cold dispatches and release
+qualification do not narrow.
 
 The verdict job's sole condition is `!cancelled()`: it evaluates failed/skipped dependencies without
 implicit `success()` filtering, and cancellation prevents a pass. A failed selector can qualify only
@@ -107,6 +116,15 @@ standalone browser interaction test is claimed by package generation. Compare ex
 results before treating the timing targets or new cold witness as achieved.
 
 ### Qualification boundaries
+
+Contributors and coding agents: open product PRs as drafts and keep corrections in draft while
+the implementation is changing. Use the informational job's step summary to identify what ran
+and what was deferred; check formatting and run relevant local tests before pushing when
+available. The draft selector reads the exact Git comparison without checking out the full
+source; the informational job still checks the integration tree. Mark ready when the source and
+local checks are settled, not to get feedback on an intermediate edit. A changed head or base
+needs fresh current-integration qualification before merge; do not rerun a still-valid unchanged
+qualification just for a new receipt.
 
 `converted_to_draft` supersedes a PR run even when its source SHA is unchanged.
 Historical checks remain accessible; neither a historical green check nor an

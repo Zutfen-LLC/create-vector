@@ -56,6 +56,17 @@ class WorkflowTriggers(unittest.TestCase):
         self.assertNotIn('cold-cache-clear:', required)
         self.assertNotIn('cache-prune:', required)
 
+    def test_only_draft_selector_uses_sparse_materialization(self):
+        for name in ('ci.yml', 'ci-qualification.yml'):
+            workflow = (WORKFLOWS / name).read_text()
+            selector = block(workflow, 'platforms', 2)
+            self.assertIn('fetch-depth: 0', selector)  # merge-base and exact integration still require history
+            self.assertIn("sparse-checkout: ${{ github.event_name == 'pull_request' && "
+                          "(toJSON(github.event.pull_request.draft) == 'true' || "
+                          "github.event.action == 'converted_to_draft') && '/.gitignore' || '' }}", selector)
+            self.assertIn('sparse-checkout-cone-mode: false', selector)
+            self.assertNotIn('sparse-checkout:', block(workflow, 'fast-feedback', 2))
+
     def test_pr_aggregate_identity_is_selected_before_any_job_runs(self):
         required = (WORKFLOWS / 'ci-qualification.yml').read_text()
         aggregate = block(required, 'web-first', 2)
@@ -76,7 +87,7 @@ class WorkflowTriggers(unittest.TestCase):
         self.assertIn('git show -s --format=%P HEAD', aggregate)
         self.assertIn('.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head', aggregate)
         self.assertIn('$d7 != "success" or .merge_commit_sha == $integration', aggregate)
-        self.assertIn('fetch-depth: 2', aggregate)
+        self.assertIn("fetch-depth: ${{ github.event_name == 'push' && needs.platforms.outputs.web == 'false' && '0' || '2' }}", aggregate)
         self.assertIn('run: python3 scripts/ci-web-first-aggregate.py', aggregate)
         self.assertIn('run: python3 scripts/ci-generate-pr-workflow.py --check', aggregate)
         subprocess.run([sys.executable, str(WORKFLOWS.parents[1] /
@@ -85,7 +96,7 @@ class WorkflowTriggers(unittest.TestCase):
     def test_d7_projects_without_changing_non_pr_triggers_or_permissions(self):
         for name in ('ci.yml', 'ci-qualification.yml'):
             workflow = (WORKFLOWS / name).read_text()
-            self.assertIn("!(github.event_name == 'pull_request' && needs.platforms.result == 'success'", block(workflow, 'gate', 2))
+            self.assertIn("!((github.event_name == 'pull_request' || github.event_name == 'push') && needs.platforms.result == 'success'", block(workflow, 'gate', 2))
             aggregate = block(workflow, 'web-first', 2)
             self.assertIn("if: github.event_name == 'pull_request' &&", aggregate)
             self.assertIn('D7_RESULT: ${{ steps.d7.outcome }}', aggregate)
@@ -94,8 +105,34 @@ class WorkflowTriggers(unittest.TestCase):
             selector = block(workflow, 'platforms', 2)
             self.assertIn('git show "$BASE:scripts/ci-d7-proof.py"', selector)
             self.assertIn('git show "$BASE:scripts/ci-change-scope.py"', selector)
-            self.assertNotRegex(selector, r'python3\s+scripts/')
+            # The only checkout-based selector call is in the early push branch.
+            self.assertEqual(re.findall(r'(?m)^.*python3(?: -I)? scripts/.*$', selector),
+                             ['            scope=$(python3 -I scripts/ci-main-push-scope.py) || exit 1'])
+            self.assertIn('if [ "$EVENT" = push ]; then\n'
+                          '            scope=$(python3 -I scripts/ci-main-push-scope.py)', selector)
             self.assertIn('[[ "$audit" == "$scope" ]] || scope=full', selector)
+
+    def test_main_push_verification_and_validation_feed_the_extended_verdict(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        aggregate = block(workflow, 'web-first', 2)
+        self.assertIn('name: extended CI aggregate', aggregate)
+        self.assertIn('needs: [fast-feedback, gate, platforms, web, affinity-full]', aggregate)
+        self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ !cancelled\(\) \}\}$')
+        self.assertIn("id: push-target\n        if: github.event_name == 'push'\n"
+                      '        run: python3 -I scripts/ci-main-push-scope.py --verify-target', aggregate)
+        self.assertIn('PUSH_TARGET_RESULT: ${{ steps.push-target.outcome }}', aggregate)
+        self.assertIn('D7_RESULT: ${{ steps.d7.outcome }}', aggregate)
+        self.assertIn('python3 -I scripts/ci-main-push-scope.py --validate-d7 "$SCOPE"', aggregate)
+        self.assertNotIn('continue-on-error:', aggregate)
+        self.assertNotIn('paths-ignore:', block(workflow, 'on'))
+
+    def test_only_obsolete_same_pr_runs_share_a_cancellation_group(self):
+        pr = (WORKFLOWS / 'ci-qualification.yml').read_text()
+        extended = (WORKFLOWS / 'ci.yml').read_text()
+        self.assertIn('group: ci-pr-${{ github.ref }}\n  cancel-in-progress: true', block(pr, 'concurrency'))
+        self.assertEqual(block(extended, 'concurrency').strip(), 'group: ci-${{ github.run_id }}')
+        for workflow in (pr, extended):
+            self.assertNotRegex(workflow, r'(?m)^    concurrency:')
 
     def test_affinity_caller_does_not_share_the_standalone_group(self):
         workflow = (WORKFLOWS / 'affinity-corpus.yml').read_text()
